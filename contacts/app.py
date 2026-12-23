@@ -102,25 +102,54 @@ def page(title, body, user=None):
 
 
 MAP_TEMPLATE = r"""
-<div class=card><h2>人脈地圖</h2><p class=mut>力導向排版（比照 Space 版）：關聯越強越靠近、同公司自然成簇 · __COUNT__ 位聯絡人 · __ECOUNT__ 關聯 · 拖曳節點自動排版、拖背景平移、滾輪/雙指捏合縮放</p>
+<style>
+main{max-width:none;margin:0;padding:0}body{overflow-x:hidden}
+.mapwrap{position:relative;width:100%;height:calc(100dvh - var(--hdr,52px));min-height:420px;background:#fffdf8;overflow:hidden}
+.mapwrap:fullscreen{width:100vw;height:100dvh}
+#svg{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;background:#fffdf8}
+.mapbar{position:absolute;top:8px;left:8px;right:8px;z-index:5;display:flex;flex-direction:column;gap:6px;align-items:flex-start;pointer-events:none}
+.mapbar>*{pointer-events:auto}
+.mappanel{background:rgba(255,255,255,.93);border:1px solid #e5e7eb;border-radius:10px;padding:6px 8px;box-shadow:0 1px 4px rgba(0,0,0,.12);display:flex;gap:6px;flex-wrap:wrap;align-items:center;max-width:100%}
+.mappanel select{width:auto;margin:0;padding:6px}
+#chips{max-height:24dvh;overflow:auto}
+.mapstats{position:absolute;left:8px;bottom:8px;z-index:5;background:rgba(255,255,255,.9);border:1px solid #e5e7eb;border-radius:8px;padding:4px 9px;max-width:calc(100vw - 16px)}
+.mapbelow{max-width:980px;margin:0 auto;padding:14px}
+@media(max-width:640px){#chips{max-height:13dvh}.mappanel{padding:5px 6px;gap:4px}button,.btn{padding:6px 9px;font-size:13px}.mapbar{top:6px;left:6px;right:6px}}
+</style>
+<div class=mapwrap id=mapwrap>
+<svg id=svg></svg>
+<div class=mapbar>
+<div class=mappanel><b>人脈地圖</b><span class=mut>__COUNT__ 人 · __ECOUNT__ 關聯</span>
 __PHOTO_BTN____ALL_BTN__
-<div style='margin:8px 0;display:flex;gap:6px;flex-wrap:wrap;align-items:center'>
-<button class=gray id=zin>＋</button><button class=gray id=zout>－</button><button class=gray id=zfit>適配全圖</button><button class=gray id=zreset>重設</button>
+<button class=gray id=zin>＋</button><button class=gray id=zout>－</button><button class=gray id=zfit>適配全圖</button><button class=gray id=zreset>重設</button><button class=gray id=zfull>全螢幕</button>
 <label class=mut>聚焦 <select id=focus><option value=''>全部人脈</option></select></label>
-<select id=hops style='display:none'><option value=1>直接關聯（1層）</option><option value=2>兩層關係（2層）</option></select>
-<span class=mut id=stats></span></div>
-<div id=chips style='display:flex;gap:6px;flex-wrap:wrap;margin:6px 0'></div>
+<select id=hops style='display:none'><option value=1>直接關聯（1層）</option><option value=2>兩層關係（2層）</option></select></div>
+<div class=mappanel id=chips></div>
+</div>
+<div class=mapstats><span class=mut id=stats></span> <span class=mut id=selinfo></span></div>
 <div id=pop style='display:none;position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:8;overflow:auto' onclick='if(event.target===this)this.style.display="none"'>
 <div style='background:#fff;max-width:720px;margin:4vh auto;padding:16px;border-radius:12px' id=popbody></div></div>
-<svg id=svg width='100%' style='height:68vh;min-height:460px;background:#fffdf8;border:1px solid #e5e7eb;border-radius:8px;touch-action:none'></svg>
-<div id=selinfo class=mut style='margin-top:8px'></div>
-<div style='margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center'><b>找關係路徑</b>
-<select id=pa></select> → <select id=pb></select> <button class=gray id=pgo>查詢</button> <span id=presult></span></div></div>
+</div>
+<div class=mapbelow><div class=card>
+<div style='display:flex;gap:6px;flex-wrap:wrap;align-items:center'><b>找關係路徑</b>
+<select id=pa style='width:auto'></select> → <select id=pb style='width:auto'></select> <button class=gray id=pgo>查詢</button> <span id=presult></span></div>
+<p class=mut>力導向排版（比照 Space 版）：關聯越強越靠近、同公司自然成簇 · 拖曳節點自動排版、拖背景平移、滾輪/雙指捏合縮放 · 地圖滿版跟隨螢幕，視窗縮放/旋轉自動重排</p>
+</div></div>
 <script>
 const ME=__ME__,N0=__NODES__,E0=__EDGES__,META=__META__;
 const svg=document.getElementById('svg');
-const MOBILE=innerWidth<640, VW=MOBILE?560:1000, VH=MOBILE?760:700;
-svg.setAttribute('viewBox','0 0 '+VW+' '+VH);
+let MOBILE=false, VW=1000, VH=700, TOPRES=0;
+// 滿版：虛擬座標長寬比跟隨畫布實際尺寸，viewBox 與容器同比例不變形
+function fitSize(){
+  const r=svg.getBoundingClientRect(), w=Math.max(r.width,320), h=Math.max(r.height,320);
+  MOBILE=w<640;
+  const asp=w/h;
+  if(asp>=1){VW=Math.round(Math.min(1500,Math.max(1000,900*asp)));VH=Math.round(VW/asp)}
+  else{VH=1150;VW=Math.round(VH*asp)}
+  svg.setAttribute('viewBox','0 0 '+VW+' '+VH);
+}
+function setHdr(){const hd=document.querySelector('header');
+  if(hd)document.documentElement.style.setProperty('--hdr',hd.offsetHeight+'px')}
 const escJ=t=>String(t==null?'':t).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const CAT={'客戶':'#1d7a5f','供應商':'#2563eb','合作夥伴':'#7c3aed','同業':'#d97706'};
 const enabled={};Object.keys(META).forEach(k=>enabled[k]=(k!=='industry'));
@@ -131,7 +160,7 @@ function layoutGraph(ns,es){
   const deg={};ns.forEach(n=>deg[n.id]=0);
   es.forEach(e=>{if(deg[e.a]!=null)deg[e.a]++;if(deg[e.b]!=null)deg[e.b]++});
   const sorted=ns.slice().sort((a,b)=>deg[b.id]-deg[a.id]||String(a.name).localeCompare(String(b.name),'zh-Hant'));
-  const cx=VW/2,cy=VH/2,stretch=MOBILE?0.8:1.35;
+  const cx=VW/2,cy=TOPRES+(VH-TOPRES)/2,stretch=Math.max(0.65,Math.min(1.45,VW/VH*0.85));
   sorted.forEach((n,i)=>{if(n.me){n.x=cx;n.y=cy}else{const r=[170,260,350][i%3],a=i/Math.max(sorted.length,1)*Math.PI*2-Math.PI/2;
     n.x=cx+Math.cos(a)*r*stretch;n.y=cy+Math.sin(a)*r}n.vx=0;n.vy=0;n.deg=deg[n.id];
     n.r=n.me?18:(n.external?12:13+Math.min(deg[n.id],10)*1.3)});
@@ -152,13 +181,15 @@ function layoutGraph(ns,es){
   // 等比塞框（留白60、放大上限3）
   let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
   ns.forEach(n=>{minx=Math.min(minx,n.x-n.r);maxx=Math.max(maxx,n.x+n.r);miny=Math.min(miny,n.y-n.r);maxy=Math.max(maxy,n.y+n.r+16)});
-  const s=Math.min(3,(VW-120)/Math.max(maxx-minx,1),(VH-120)/Math.max(maxy-miny,1));
-  const ox0=(VW-(maxx-minx)*s)/2-minx*s, oy0=(VH-(maxy-miny)*s)/2-miny*s;
+  const mg=Math.min(60,Math.max(24,Math.min(VW,VH)*0.07));
+  const s=Math.min(3,(VW-2*mg)/Math.max(maxx-minx,1),(VH-TOPRES-2*mg)/Math.max(maxy-miny,1));
+  const ox0=(VW-(maxx-minx)*s)/2-minx*s, oy0=TOPRES+(VH-TOPRES-(maxy-miny)*s)/2-miny*s;
   ns.forEach(n=>{n.x=n.x*s+ox0;n.y=n.y*s+oy0});
-  for(let k=0;k<8;k++){collide(ns,null,30);
-    ns.forEach(n=>{n.x=Math.max(n.r+34,Math.min(VW-n.r-34,n.x));
-      n.y=Math.max(n.r+18,Math.min(VH-n.r-24,n.y))})}
-  collide(ns,null,60);
+  const clampAll=()=>ns.forEach(n=>{const mx=Math.max(n.r+20,effR(n)+4);
+      n.x=Math.max(mx,Math.min(VW-mx,n.x));
+      n.y=Math.max(TOPRES+n.r+18,Math.min(VH-n.r-24,n.y))});
+  for(let k=0;k<8;k++){collide(ns,null,30);clampAll()}
+  collide(ns,null,60);clampAll();collide(ns,null,30);clampAll();
   return ns;
 }
 // 碰撞避讓：節點＋標籤不重疊（有效半徑含標籤半寬，最小間距 effA+effB+34）
@@ -190,7 +221,10 @@ function visibleGraph(){
   return {ns,es};
 }
 function rebuild(){const g=visibleGraph();nodes=g.ns;edges=g.es;by={};nodes.forEach(n=>by[n.id]=n);
-  layoutGraph(nodes,edges);scale=1;ox=0;oy=0;draw();renderChips();renderStats()}
+  renderChips();
+  const bar=document.querySelector('.mapbar'),sr=svg.getBoundingClientRect();
+  TOPRES=bar&&sr.height?Math.min(VH*0.45,(bar.offsetHeight+18)/sr.height*VH):0;
+  layoutGraph(nodes,edges);scale=1;ox=0;oy=0;draw();renderStats()}
 function renderStats(){
   const deg={};edges.forEach(e=>{if(e.a!=='__me__')deg[e.a]=(deg[e.a]||0)+1;if(e.b!=='__me__')deg[e.b]=(deg[e.b]||0)+1});
   let top=null;Object.keys(deg).forEach(id=>{if(by[id]&&!by[id].external&&(!top||deg[id]>deg[top]))top=id});
@@ -224,9 +258,9 @@ function draw(){
     if(n.me){inner=`<circle cx='${n.x}' cy='${n.y}' r='18' fill='#d97706' stroke='#fff' stroke-width='2'/><text x='${n.x}' y='${n.y+5}' text-anchor='middle' font-size='15' fill='#fff' font-weight='bold'>我</text>`}
     else if(n.external){inner=`<circle cx='${n.x}' cy='${n.y}' r='12' fill='#fffdf8' stroke='#7c3aed' stroke-dasharray='4 3' stroke-width='2'/><text x='${n.x}' y='${n.y+4}' text-anchor='middle' font-size='11' fill='#7c3aed' font-weight='bold'>${escJ((n.name||'?').slice(0,1))}</text>`}
     else if(n.front){inner=`<defs><clipPath id='cp-${escJ(n.id)}'><circle cx='${n.x}' cy='${n.y}' r='${n.r}'/></clipPath></defs><image href='/photo/${n.owner}/${escJ(n.id)}/front' x='${n.x-n.r*1.5}' y='${n.y-n.r}' width='${n.r*3}' height='${n.r*2}' preserveAspectRatio='xMidYMid slice' clip-path='url(#cp-${escJ(n.id)})'/><circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='none' stroke='${ringColor(n)}' stroke-width='${selected===n.id?3.5:2.5}'/>`}
-    else{inner=`<circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='${ringColor(n)}' stroke='${selected===n.id?'#111':'#fff'}' stroke-width='${selected===n.id?3.5:1.5}'/><text x='${n.x}' y='${n.y+4}' text-anchor='middle' font-size='${MOBILE?16:12}' fill='#fff' font-weight='bold'>${escJ((n.name||'?').slice(0,1))}</text>`}
+    else{inner=`<circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='${ringColor(n)}' stroke='${selected===n.id?'#111':'#fff'}' stroke-width='${selected===n.id?3.5:1.5}'/><text x='${n.x}' y='${n.y+4}' text-anchor='middle' font-size='${MOBILE?16:11}' fill='#fff' font-weight='bold'>${escJ((n.name||'?').slice(0,1))}</text>`}
     const label=(showLabels&&(nodes.length<=60||selected===n.id||neigh.has(n.id)||(n.deg||0)>=4))
-      ?`<text x='${n.x}' y='${n.y+n.r+15}' text-anchor='middle' font-size='${MOBILE?18:13}' fill='#1c2733' style='paint-order:stroke;stroke:#fffdf8;stroke-width:3'>${escJ(String(n.name||'').slice(0,9))}</text>`:'';
+      ?`<text x='${n.x}' y='${n.y+n.r+15}' text-anchor='middle' font-size='${MOBILE?18:11}' fill='#1c2733' style='paint-order:stroke;stroke:#fffdf8;stroke-width:3'>${escJ(String(n.name||'').slice(0,9))}</text>`:'';
     s+=`<g data-id='${escJ(n.id)}' opacity='${dim?0.25:1}' style='cursor:grab'>${inner}${label}<title>${escJ(n.company||'')}</title></g>`});
   svg.innerHTML=`<g transform='translate(${ox},${oy}) scale(${scale})'>${s}</g>`;
   svg.querySelectorAll('g[data-id]').forEach(g=>{g.addEventListener('pointerdown',ev=>startDrag(ev,by[g.dataset.id]))});
@@ -252,7 +286,7 @@ function showPop(n){
 // 即時力導向：拖曳時鄰近讓位＋碰撞避讓，放開後平滑穩定
 let simRAF=null;
 function simTick(pinned){
-  const cx=VW/2,cy=VH/2;
+  const cx=VW/2,cy=TOPRES+(VH-TOPRES)/2;
   for(let i=0;i<nodes.length;i++)for(let j=i+1;j<nodes.length;j++){const a=nodes[i],b=nodes[j];
     let dx=a.x-b.x,dy=a.y-b.y,d2=dx*dx+dy*dy||1,d=Math.sqrt(d2);
     const f=Math.min(22000/d2,5)*0.6;a.vx=(a.vx||0)+dx/d*f;a.vy=(a.vy||0)+dy/d*f;b.vx=(b.vx||0)-dx/d*f;b.vy=(b.vy||0)-dy/d*f}
@@ -332,6 +366,9 @@ document.getElementById('zin').onclick=()=>zoomBtn(1.3);
 document.getElementById('zout').onclick=()=>zoomBtn(1/1.3);
 document.getElementById('zfit').onclick=()=>{scale=1;ox=0;oy=0;draw()};
 document.getElementById('zreset').onclick=()=>{selected=null;rebuild()};
+document.getElementById('zfull').onclick=()=>{const w=document.getElementById('mapwrap');
+  if(document.fullscreenElement)document.exitFullscreen();
+  else if(w.requestFullscreen)w.requestFullscreen()};
 const focusSel=document.getElementById('focus');
 N0.filter(n=>!n.external).forEach(n=>{const o=document.createElement('option');o.value=n.id;o.textContent='以'+n.name+'為中心';focusSel.appendChild(o)});
 focusSel.onchange=()=>{focusId=focusSel.value;
@@ -352,8 +389,14 @@ document.getElementById('pgo').onclick=()=>{
   const nameOf=id=>id==='__me__'?'我':(N0.find(n=>n.id===id)||{}).name||id;
   el.textContent=path.map(nameOf).join(' → ')+'（共 '+(path.length-1)+' 步）';
 };
-rebuild();
-globalThis.__mapTest={layoutGraph,collide,simTick,get nodes(){return nodes},get edges(){return edges},rebuild};
+setHdr();fitSize();rebuild();
+let rszT=null;
+function onResize(){clearTimeout(rszT);rszT=setTimeout(()=>{setHdr();fitSize();rebuild()},200)}
+addEventListener('resize',onResize);
+addEventListener('orientationchange',onResize);
+document.addEventListener('fullscreenchange',onResize);
+globalThis.__mapTest={layoutGraph,collide,simTick,fitSize,get nodes(){return nodes},get edges(){return edges},rebuild,
+  get VW(){return VW},get VH(){return VH}};
 </script>
 """
 
