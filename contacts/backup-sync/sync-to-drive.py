@@ -2,7 +2,10 @@
 """Pull latest encrypted contacts backup from your-server and upload to
 Google Drive root (only place allowed for backups). Idempotent: skips
 files already in Drive root with same name+size. Keeps newest 14 daily
-backups in Drive (older ones trashed, reversible). Prints one OK line;
+backups in Drive (older ones trashed, reversible). Also pulls the
+newest monthly DB archive (contacts-YYYYMM.db.gz.gpg) when present.
+Monthly archives are NEVER deleted (user rule 2026-12-23), on the
+host or in Drive; this script has no archive-deletion logic. Prints one OK line;
 exits non-zero on any failure. Ciphertext only - never decrypts."""
 import hashlib, json, os, subprocess, sys
 from pathlib import Path
@@ -28,6 +31,63 @@ def drive_list():
     if r.returncode != 0:
         raise RuntimeError(f"drive list failed: {r.stderr[-500:]}")
     return json.loads(r.stdout).get("files", [])
+
+
+def drive_list_archive():
+    q = "name contains 'contacts-20' and name contains '.db.gz.gpg' and trashed=false"
+    r = run([DRIVE, "drive", "files", "list", "--params",
+             json.dumps({"q": q, "pageSize": 100,
+                         "fields": "files(id,name,size,parents,modifiedTime)"})])
+    if r.returncode != 0:
+        raise RuntimeError(f"drive archive list failed: {r.stderr[-500:]}")
+    return json.loads(r.stdout).get("files", [])
+
+def sync_monthly_archive():
+    """Upload newest monthly archive trio; archives are never deleted.
+    Returns a status fragment for the OK line. No archive on host is
+    not an error (monthly job may not have run yet)."""
+    r = run(SSH + ["sudo ls -t /var/backups/contacts-manager/contacts-*.db.gz.gpg 2>/dev/null | head -1"])
+    remote = r.stdout.strip()
+    if r.returncode != 0 or not remote:
+        return "archive=none-on-host"
+    name = os.path.basename(remote)
+    ym = name.replace("contacts-", "").replace(".db.gz.gpg", "")
+    files = [name, name + ".sha256", f"contacts-{ym}.manifest.txt"]
+    for f in files:
+        local = STAGE / f
+        with open(local, "wb") as fh:
+            p = subprocess.run(SSH + [f"sudo cat /var/backups/contacts-manager/{f}"],
+                               stdout=fh, stderr=subprocess.PIPE, timeout=600)
+        if p.returncode != 0 or local.stat().st_size == 0:
+            raise RuntimeError(f"archive pull failed {f}: {p.stderr.decode()[-500:]}")
+    expect = (STAGE / (name + ".sha256")).read_text().split()[0]
+    h = hashlib.sha256()
+    with open(STAGE / name, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    if h.hexdigest() != expect:
+        raise RuntimeError(f"archive sha256 mismatch local={h.hexdigest()} expect={expect}")
+    size = (STAGE / name).stat().st_size
+    existing_pairs = {(f["name"], str(f.get("size"))) for f in drive_list_archive()}
+    uploaded = []
+    for f in files:
+        lsize = str((STAGE / f).stat().st_size)
+        if (f, lsize) in existing_pairs:
+            continue
+        r = run([DRIVE, "drive", "+upload", str(STAGE / f), "--parent", "root"])
+        if r.returncode != 0:
+            raise RuntimeError(f"drive archive upload failed {f}: {(r.stdout + r.stderr)[-500:]}")
+        uploaded.append(f)
+    after = drive_list_archive()
+    if (name, str(size)) not in {(f["name"], str(f.get("size"))) for f in after}:
+        raise RuntimeError("drive archive verify failed: missing or size mismatch")
+    gpg_names = sorted([f["name"] for f in after if f["name"].endswith(".db.gz.gpg")], reverse=True)
+    for f in files:
+        (STAGE / f).unlink(missing_ok=True)
+    return (f"archive={name} archive_size={size} archive_sha256={expect} "
+            f"archive_uploaded={','.join(uploaded) or 'none(already-in-drive)'} "
+            f"drive_archives={len(gpg_names)} archive_deleted=never")
+
 
 def main():
     STAGE.mkdir(parents=True, exist_ok=True)
@@ -55,11 +115,11 @@ def main():
     if h.hexdigest() != expect:
         raise RuntimeError(f"sha256 mismatch local={h.hexdigest()} expect={expect}")
     size = (STAGE / name).stat().st_size
-    existing = {f["name"]: f for f in drive_list()}
+    existing_pairs = {(f["name"], str(f.get("size"))) for f in drive_list()}
     uploaded = []
     for f in files:
         lsize = str((STAGE / f).stat().st_size)
-        if f in existing and str(existing[f].get("size")) == lsize:
+        if (f, lsize) in existing_pairs:
             continue
         r = run([DRIVE, "drive", "+upload", str(STAGE / f), "--parent", "root"])
         if r.returncode != 0:
@@ -68,7 +128,7 @@ def main():
     # Verify arrival + prune to newest KEEP daily backups (trash, reversible)
     after = drive_list()
     by_name = {f["name"]: f for f in after}
-    if name not in by_name or str(by_name[name].get("size")) != str(size):
+    if (name, str(size)) not in {(f["name"], str(f.get("size"))) for f in after}:
         raise RuntimeError("drive verify failed: backup missing or size mismatch")
     gpg_names = sorted([f["name"] for f in after if f["name"].endswith(".tar.gz.gpg")], reverse=True)
     trashed = []
@@ -83,9 +143,11 @@ def main():
                     trashed.append(victim)
     for f in files:
         (STAGE / f).unlink(missing_ok=True)
+    archive_status = sync_monthly_archive()
     line = (f"OK file={name} size={size} sha256={expect} "
             f"uploaded={','.join(uploaded) or 'none(already-in-drive)'} "
-            f"drive_backups={min(len(gpg_names), KEEP)} trashed={','.join(trashed) or 'none'}")
+            f"drive_backups={min(len(gpg_names), KEEP)} trashed={','.join(trashed) or 'none'} "
+            + archive_status)
     with open(LOG, "a") as fh:
         fh.write(line + "\n")
     print(line)
