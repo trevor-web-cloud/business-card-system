@@ -24,14 +24,14 @@ STATE_DIR = os.path.join(BASE, "state")
 WORK_DIR = os.path.join(BASE, "work")
 HOST = "ubuntu@203.0.113.10"
 REMOTE = "~/business-card-scanner/data"
-SSH = ["ssh", "-i", os.path.expanduser("~/.ssh/oracle-osaka"),
+SSH = ["ssh", "-i", os.path.expanduser("~/.ssh/your-server"),
        "-o", "ProxyCommand=python3 " + os.path.expanduser(
-           "~/workspace/oracle-osaka/ssh_proxy.py") + " %h %p",
+           "~/workspace/your-server/ssh_proxy.py") + " %h %p",
        "-o", "StrictHostKeyChecking=accept-new",
        "-o", "ConnectTimeout=30", HOST]
-SCP = ["scp", "-i", os.path.expanduser("~/.ssh/oracle-osaka"),
+SCP = ["scp", "-i", os.path.expanduser("~/.ssh/your-server"),
        "-o", "ProxyCommand=python3 " + os.path.expanduser(
-           "~/workspace/oracle-osaka/ssh_proxy.py") + " %h %p",
+           "~/workspace/your-server/ssh_proxy.py") + " %h %p",
        "-o", "StrictHostKeyChecking=accept-new",
        "-o", "ConnectTimeout=30"]
 FIELDS = ["name", "name_alt", "name_alt_lang", "company", "title",

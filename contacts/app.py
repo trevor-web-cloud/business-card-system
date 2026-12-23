@@ -39,6 +39,20 @@ ATTACH_CTYPES = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsh
 def now(): return datetime.now(TZ)
 def ts(): return now().isoformat(timespec="seconds")
 def esc(s): return html.escape(str(s or ""), quote=True)
+def em_text(email):
+    # <!--email_off--> 為 Cloudflare 官方停用混淆標記：登入後頁面顯示真實 Email，不被改寫為 [email protected]
+    return f"<!--email_off-->{esc(email)}<!--/email_off-->" if email else ""
+def em_actions(email):
+    if not email: return ""
+    q = urllib.parse.quote(email)
+    return ("<!--email_off-->"
+            f"<a href='mailto:{esc(email)}'>{esc(email)}</a> "
+            f"<a class='btn gray' style='padding:2px 8px;font-size:12px' href='mailto:{esc(email)}'>✉ 寄信</a> "
+            f"<a class='btn gray' style='padding:2px 8px;font-size:12px' target=_blank rel=noopener "
+            f"href='https://outlook.office.com/mail/deeplink/compose?to={q}'>Outlook 網頁版</a> "
+            f"<button type=button class=gray style='padding:2px 8px;font-size:12px' data-email=\"{esc(email)}\" "
+            "onclick='navigator.clipboard&&navigator.clipboard.writeText(this.dataset.email).then(()=>this.textContent=\"已複製\")'>複製 Email</button>"
+            "<!--/email_off-->")
 def sha(s): return hashlib.sha256(s.encode()).hexdigest()
 
 def db():
@@ -351,17 +365,17 @@ def thumb_path(owner, cid, side):
         return src
 
 CSS = """*{box-sizing:border-box}body{font-family:-apple-system,'PingFang TC','Microsoft JhengHei',sans-serif;margin:0;background:#f4f6f8;color:#1c2733;font-size:16px}
-header{background:#14532d;color:#fff;padding:10px 16px;display:flex;gap:8px 16px;align-items:center;flex-wrap:wrap}
+header{background:#1e3a8a;color:#fff;padding:10px 16px;display:flex;gap:8px 16px;align-items:center;flex-wrap:wrap}
 header a{color:#fff;text-decoration:none;white-space:nowrap;padding:4px 2px}
 header a.active{font-weight:bold;border-bottom:3px solid #fbbf24}
-header .who{margin-left:auto;color:#d1fae5;font-size:13px;overflow-wrap:anywhere}main{max-width:1180px;margin:0 auto;padding:16px}
+header .who{margin-left:auto;color:#bfdbfe;font-size:13px;overflow-wrap:anywhere}main{max-width:1180px;margin:0 auto;padding:16px}
 .card{overflow-x:auto}
 .card{background:#fff;border-radius:10px;padding:14px;margin:10px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}
 input,select,textarea{width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:8px;margin:4px 0 10px;font-size:16px}
-button,.btn{background:#15803d;color:#fff;border:0;padding:9px 16px;border-radius:8px;cursor:pointer;text-decoration:none;display:inline-block;font-size:15px}
+button,.btn{background:#2563eb;color:#fff;border:0;padding:9px 16px;border-radius:8px;cursor:pointer;text-decoration:none;display:inline-block;font-size:15px}
 button.gray,.btn.gray{background:#64748b}button.red{background:#b91c1c}
 table{width:100%;border-collapse:collapse}td,th{padding:7px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top}
-.mut{color:#64748b;font-size:13px}.tag{background:#dcfce7;border-radius:99px;padding:2px 9px;font-size:12px;margin-right:4px}
+.mut{color:#64748b;font-size:13px}.tag{background:#dbeafe;border-radius:99px;padding:2px 9px;font-size:12px;margin-right:4px}
 .row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:150px}
 img.cardimg{max-width:100%;border-radius:8px;cursor:zoom-in}
 #zoom{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;overflow:hidden;z-index:9}
@@ -370,9 +384,9 @@ img.cardimg{max-width:100%;border-radius:8px;cursor:zoom-in}
 
 NAV_ITEMS = [("/today", "今日待辦"), ("/", "聯絡人"), ("/products", "產品"),
              ("/scan", "掃描名片"), ("/map", "地圖"), ("/crm", "CRM"),
-             ("/trash", "回收站"), ("/admin", "管理")]
+             ("/interviews", "訪談紀錄"), ("/trash", "回收站"), ("/admin", "管理")]
 NAV_ACTIVE_BY_TITLE = {"今日待辦": "/today", "聯絡人": "/", "編輯": "/", "產品標籤": "/products",
-                       "掃描名片": "/scan", "人脈地圖": "/map", "CRM": "/crm",
+                       "掃描名片": "/scan", "人脈地圖": "/map", "CRM": "/crm", "訪談紀錄": "/interviews",
                        "回收站": "/trash", "管理": "/admin", "稽核": "/admin"}
 
 def nav_items(user):
@@ -385,7 +399,7 @@ def nav_html(user, active=""):
         f'<a href="{h}"{" class=active aria-current=page" if h == active else ""}>{t}</a>'
         for h, t in nav_items(user))
     return (f"<b>人脈管理器</b>{links}"
-            f"<span class=who>{esc(user['email'])}（{ROLES.get(user['role'], user['role'])}）</span>"
+            f"<span class=who>{em_text(user['email'])}（{ROLES.get(user['role'], user['role'])}）</span>"
             f'<form method="post" action="/logout" style="display:inline">'
             f'<input type="hidden" name="csrf" value="{esc(user["_csrf"])}">'
             f'<button class="gray">登出</button></form>')
@@ -534,17 +548,135 @@ function layoutGraph(ns,es){
 }
 // 碰撞避讓：節點＋標籤不重疊；不同群組再加 crossGap 間隙（bounding box 零重疊）
 function effR(n){return Math.max(n.r+18,Math.min(String(n.name||'').length,9)*7.5,Math.min(String(n.company||'').length,8)*5)}
-function collide(ns,pinned,rounds){
-  for(let k=0;k<rounds;k++){let moved=0;
+// 節點 bounding box：圓＋姓名標籤（標籤在圓下方）
+function nodeBox(n){
+  const hw=Math.max(n.r,Math.min(String(n.name||'').length,9)*(MOBILE?9:6)+(n.grade?16:0));
+  return {x1:n.x-hw,x2:n.x+hw,y1:n.y-n.r-4,y2:n.y+n.r+(MOBILE?26:20)};
+}
+// 群組 bounding box：同群組全部節點 box 聯集（「我」不計）
+function groupBoxes(ns){
+  const map={};
+  ns.forEach(n=>{if(n.me)return;const k=n.grp||grpKey(n);const b=nodeBox(n);
+    const g=map[k]||(map[k]={key:k,members:[],x1:1e9,y1:1e9,x2:-1e9,y2:-1e9});
+    g.members.push(n);
+    g.x1=Math.min(g.x1,b.x1);g.y1=Math.min(g.y1,b.y1);
+    g.x2=Math.max(g.x2,b.x2);g.y2=Math.max(g.y2,b.y2)});
+  return Object.values(map);
+}
+// 群組級碰撞：不同群組 bbox 保持最小間隙，整簇推開；拖曳中的群組（pinned 所在）不動、對方退讓
+function groupCollide(ns,pinned){
+  const gap=Math.min(28,crossGap()*0.5),gs=groupBoxes(ns);let moved=0;
+  for(let i=0;i<gs.length;i++)for(let j=i+1;j<gs.length;j++){const A=gs[i],B=gs[j];
+    const ox=Math.min(A.x2,B.x2)-Math.max(A.x1,B.x1)+gap;
+    const oy=Math.min(A.y2,B.y2)-Math.max(A.y1,B.y1)+gap;
+    if(ox<=0||oy<=0)continue;
+    const aPin=pinned&&A.members.includes(pinned),bPin=pinned&&B.members.includes(pinned);
+    if(aPin&&bPin)continue;
+    let dx=0,dy=0;
+    if(ox<oy)dx=((A.x1+A.x2)<(B.x1+B.x2)?-1:1)*ox;
+    else dy=((A.y1+A.y2)<(B.y1+B.y2)?-1:1)*oy;
+    const aShare=aPin?0:(bPin?1:0.5),bShare=bPin?0:(aPin?1:0.5);
+    A.members.forEach(n=>{if(n!==pinned){n.x+=dx*aShare;n.y+=dy*aShare}});
+    B.members.forEach(n=>{if(n!==pinned){n.x-=dx*bShare;n.y-=dy*bShare}});
+    moved++}
+  return moved;
+}
+function clampNodes(ns,pinned){
+  ns.forEach(n=>{if(n===pinned)return;const mx=Math.max(n.r+20,effR(n)+4);
+    n.x=Math.max(mx,Math.min(VW-mx,n.x));
+    n.y=Math.max(TOPRES+n.r+8,Math.min(VH-n.r-(MOBILE?76:44),n.y))});
+}
+function collide(ns,pinned,rounds,clamp){
+  const pairPass=()=>{let moved=0;
     for(let i=0;i<ns.length;i++)for(let j=i+1;j<ns.length;j++){const a=ns[i],b=ns[j];
       let dx=b.x-a.x,dy=b.y-a.y,d=Math.sqrt(dx*dx+dy*dy),min=effR(a)+effR(b)+34+((a.grp||grpKey(a))===(b.grp||grpKey(b))?0:crossGap());
       if(d<min){if(d<0.01){dx=(i-j)||1;dy=1;d=Math.sqrt(dx*dx+dy*dy)}
-        const push=(min-d)/2,ux=dx/d,uy=dy/d;
-        if(a!==pinned){a.x-=ux*push;a.y-=uy*push}
-        if(b!==pinned){b.x+=ux*push;b.y+=uy*push}
+        const push=min-d,ux=dx/d,uy=dy/d;
+        const aShare=a===pinned?0:(b===pinned?1:0.5),bShare=b===pinned?0:(a===pinned?1:0.5);
+        a.x-=ux*push*aShare;a.y-=uy*push*aShare;
+        b.x+=ux*push*bShare;b.y+=uy*push*bShare
         moved++}}
+    return moved};
+  for(let k=0;k<rounds;k++){
+    let moved=pairPass();
+    moved+=groupCollide(ns,pinned);
+    moved+=pairPass();
+    if(clamp){clampNodes(ns,pinned);moved+=pairPass()}
     if(!moved)break}
   return ns;
+}
+// 群組標籤 pill 放置：bbox 與所有節點/姓名/其他 pill 零重疊搜尋；無零重疊位時取最小重疊
+// 跟隨性：錨點＝簇質心 x＋簇頂上方；評分含與錨點/前幀距離，拖曳時平滑跟隨不跳位；縮放/平移同 SVG transform 同步
+let pillCache={};
+function placeGroupLabels(){
+  const groups={};
+  nodes.forEach(n=>{if(!n.me&&!n.external&&n.company){(groups[n.company]=groups[n.company]||[]).push(n)}});
+  const fs=12,lh=fs+10,placed=[];
+  const boxes=nodes.map(nodeBox);
+  const score=(x,y,w)=>{
+    let sc=0;const x1=x-w/2-4,x2=x+w/2+4,y1=y-lh/2-4,y2=y+lh/2+4;
+    for(const b of boxes){const ox=Math.min(x2,b.x2)-Math.max(x1,b.x1),oy=Math.min(y2,b.y2)-Math.max(y1,b.y1);
+      if(ox>0&&oy>0)sc+=ox*oy}
+    for(const q of placed){const ox=Math.min(x2,q.x+q.w/2+6)-Math.max(x1,q.x-q.w/2-6),
+      oy=Math.min(y2,q.y+lh/2+6)-Math.max(y1,q.y-lh/2-6);
+      if(ox>0&&oy>0)sc+=ox*oy*2}
+    return sc};
+  Object.keys(groups).sort().forEach(co=>{
+    const ms=groups[co];
+    const cx=ms.reduce((a,n)=>a+n.x,0)/ms.length;
+    const top=Math.min(...ms.map(n=>n.y-n.r));
+    const text=String(co).slice(0,14)+(ms.length>1?' · '+ms.length+'人':'');
+    const w=Math.max(56,text.length*(fs*0.95)+18);
+    const ax=Math.max(w/2+4,Math.min(VW-w/2-4,cx));
+    const ay=Math.max(TOPRES+lh/2+4,Math.min(VH-lh/2-4,top-lh/2-10));
+    const prev=pillCache[co];
+    const obj=(x,y,sc)=>sc*20+Math.hypot(x-ax,y-ay)*4+(prev?Math.hypot(x-prev.x,y-prev.y)*14:0);
+    let best={x:ax,y:ay,sc:score(ax,ay,w)};
+    best.obj=obj(best.x,best.y,best.sc);
+    if(prev){const px=Math.max(w/2+4,Math.min(VW-w/2-4,prev.x)),
+      py=Math.max(TOPRES+lh/2+4,Math.min(VH-lh/2-4,prev.y)),psc=score(px,py,w);
+      if(psc===0&&(best.sc>0||obj(px,py,0)<best.obj))best={x:px,y:py,sc:0,obj:obj(px,py,0)}}
+    // 錨點/前幀已零重疊且貼近錨點時直接採用（拖曳每幀免全域搜尋、跟隨不滯後）
+    if(best.sc===0&&Math.hypot(best.x-ax,best.y-ay)<70){
+      pillCache[co]={x:best.x,y:best.y};
+      placed.push({company:co,text,x:best.x,y:best.y,w,h:lh,fs,overlap:0,
+                   anchorX:ax,anchorY:ay,centroidX:cx});
+      return;
+    }
+    const cands=[[ax,ay]];
+    if(prev)cands.push([Math.max(w/2+4,Math.min(VW-w/2-4,prev.x)),
+                         Math.max(TOPRES+lh/2+4,Math.min(VH-lh/2-4,prev.y))]);
+    const grid=[],R=Math.max(240,Math.min(VW,VH)*0.42);
+    for(let y=TOPRES+lh/2+4;y<=VH-lh/2-4;y+=lh)
+      for(let x=w/2+4;x<=VW-w/2-4;x+=36){
+        const da=Math.hypot(x-ax,y-ay),dp=prev?Math.hypot(x-prev.x,y-prev.y):0;
+        if(da>R&&dp>R)continue; // 不與群組分離過遠；半徑內無零重疊位時下方全域兜底
+        grid.push([da*4+dp*14,x,y])}
+    grid.sort((a,b)=>a[0]-b[0]);
+    grid.slice(0,260).forEach(g=>cands.push([g[1],g[2]]));
+    for(const [x,y] of cands){
+      const sc=score(x,y,w),o=obj(x,y,sc);
+      // 零重疊優先；同為零重疊或同為重疊時取跟隨評分最佳（近錨點＋近前幀）
+      if((sc===0&&best.sc>0)||((sc===0)===(best.sc===0)&&o<best.obj))
+        best={x,y,sc,obj:o};
+    }
+    if(best.sc>0){
+      const far=[];
+      for(let y=TOPRES+lh/2+4;y<=VH-lh/2-4;y+=lh)
+        for(let x=w/2+4;x<=VW-w/2-4;x+=36)
+          far.push([Math.hypot(x-ax,y-ay),x,y]);
+      far.sort((a,b)=>a[0]-b[0]);
+      for(const [,x,y] of far.slice(0,400)){
+        const sc=score(x,y,w),o=obj(x,y,sc);
+        if(sc===0&&o<best.obj||sc>0&&best.sc>0&&o<best.obj)best={x,y,sc,obj:o};
+        if(best.sc===0&&Math.hypot(x-ax,y-ay)>Math.hypot(best.x-ax,best.y-ay)+120)break;
+      }
+    }
+    pillCache[co]={x:best.x,y:best.y};
+    placed.push({company:co,text,x:best.x,y:best.y,w,h:lh,fs,overlap:best.sc,
+                 anchorX:ax,anchorY:ay,centroidX:cx});
+  });
+  return placed;
 }
 function visibleGraph(){
   let ns=[ME].concat(N0.map(n=>Object.assign({},n)));
@@ -563,7 +695,7 @@ function visibleGraph(){
   }
   return {ns,es};
 }
-function rebuild(){const g=visibleGraph();nodes=g.ns;edges=g.es;by={};nodes.forEach(n=>by[n.id]=n);
+function rebuild(){pillCache={};const g=visibleGraph();nodes=g.ns;edges=g.es;by={};nodes.forEach(n=>by[n.id]=n);
   renderChips();
   const bar=document.querySelector('.mapbar'),sr=svg.getBoundingClientRect();
   // 頂部保留區＝浮動面板（工具列＋chips）實際底緣＋安全邊，節點與標籤不被遮
@@ -606,44 +738,10 @@ function draw(){
     const label=labOn
       ?`<text x='${n.x}' y='${n.y+n.r+15}' text-anchor='middle' font-size='${MOBILE?18:11}' fill='#1c2733' style='paint-order:stroke;stroke:#fffdf8;stroke-width:3'>${escJ(String(n.name||'').slice(0,9)+(n.grade?' ['+n.grade+']':''))}</text>`:'';
     s+=`<g data-id='${escJ(n.id)}' opacity='${dim?0.25:1}' style='cursor:grab'>${inner}${label}<title>${escJ(n.company||'')}</title></g>`});
-  // 群組標籤：每公司一枚 pill（公司名稱＋人數），置於簇上方，避開節點圓與姓名標籤
+  // 群組標籤：每公司一枚 pill（公司名稱＋人數），placeGroupLabels 保證與節點/姓名/其他 pill 零重疊
   if(showLabels){
-    const groups={};
-    nodes.forEach(n=>{if(!n.me&&!n.external&&n.company){(groups[n.company]=groups[n.company]||[]).push(n)}});
-    const placed=[];
-    const fs=MOBILE?12:12, lh=fs+10;
-    Object.keys(groups).sort().forEach(co=>{
-      const ms=groups[co];
-      const cx=ms.reduce((a,n)=>a+n.x,0)/ms.length;
-      const top=Math.min(...ms.map(n=>n.y-n.r));
-      const text=String(co).slice(0,14)+(ms.length>1?' · '+ms.length+'人':'');
-      const w=Math.max(56,text.length*(fs*0.95)+18);
-      let lx=Math.max(w/2+4,Math.min(VW-w/2-4,cx)), ly=Math.max(TOPRES+lh/2+4,top-lh/2-10);
-      const hit=(x,y)=>{
-        for(const n of nodes){ // 節點圓＋姓名標籤區
-          if(Math.abs(x-n.x)<w/2+effR(n)*0.7 && y+lh/2>n.y-n.r-4 && y-lh/2<n.y+n.r+20)return true}
-        for(const q of placed){if(Math.abs(x-q.x)<(w+q.w)/2+6&&Math.abs(y-q.y)<lh+6)return true}
-        return false};
-      // 由簇上方往外搜尋不重疊位置；找不到時全畫布格點搜尋離簇最近的空位
-      if(hit(lx,ly)){
-        let found=false;
-        outer:for(let step=1;step<=14;step++){
-          for(const [dx,dy] of [[0,-step*lh],[step*46,-step*lh*0.6],[-step*46,-step*lh*0.6],[step*70,0],[-step*70,0],[0,step*lh]]){
-            const x=Math.max(w/2+4,Math.min(VW-w/2-4,cx+dx)), y=Math.max(TOPRES+lh/2+4,Math.min(VH-lh/2-4,top-lh/2-10+dy));
-            if(!hit(x,y)){lx=x;ly=y;found=true;break outer}
-          }
-        }
-        if(!found){
-          const cands=[];
-          for(let y=TOPRES+lh/2+4;y<=VH-lh/2-4;y+=lh*0.8)
-            for(let x=w/2+4;x<=VW-w/2-4;x+=36)
-              cands.push([Math.hypot(x-cx,y-(top-lh/2-10)),x,y]);
-          cands.sort((a,b)=>a[0]-b[0]);
-          for(const [,x,y] of cands){if(!hit(x,y)){lx=x;ly=y;break}}
-        }
-      }
-      placed.push({x:lx,y:ly,w});
-      s+=`<g class=grouplabel data-company='${escJ(co)}' pointer-events='none'><rect x='${lx-w/2}' y='${ly-lh/2}' width='${w}' height='${lh}' rx='${lh/2}' fill='#14532d' opacity='0.92'/><text x='${lx}' y='${ly+fs*0.36}' text-anchor='middle' font-size='${fs}' font-weight='bold' fill='#fff'>${escJ(text)}</text></g>`;
+    placeGroupLabels().forEach(q=>{
+      s+=`<g class=grouplabel data-company='${escJ(q.company)}' pointer-events='none'><rect x='${q.x-q.w/2}' y='${q.y-q.h/2}' width='${q.w}' height='${q.h}' rx='${q.h/2}' fill='#1e3a8a' opacity='0.92'/><text x='${q.x}' y='${q.y+q.fs*0.36}' text-anchor='middle' font-size='${q.fs}' font-weight='bold' fill='#fff'>${escJ(q.text)}</text></g>`;
     });
   }
   svg.innerHTML=`<g transform='translate(${ox},${oy}) scale(${scale})'>${s}</g>`;
@@ -694,12 +792,23 @@ function simTick(pinned){
     const rest=(a.me||b.me)?300:(same?Math.max(105,185-e.weight*8):Math.max(195,335-e.weight*12));
     const f=(d-rest)*((a.me||b.me)?0.018:(same?0.045:0.012));
     a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f});
+  // 簇心斥力（拖曳中同 layoutGraph）：不同群組質心太近整簇推開，維持簇間間隙
+  const gmap={};nodes.forEach(n=>{if(n.me)return;const k=n.grp||grpKey(n);(gmap[k]=gmap[k]||[]).push(n)});
+  const gks=Object.keys(gmap),cen={};
+  gks.forEach(k=>{let x=0,y=0;gmap[k].forEach(n=>{x+=n.x;y+=n.y});
+    cen[k]={x:x/gmap[k].length,y:y/gmap[k].length,r:75+Math.sqrt(gmap[k].length)*58}});
+  for(let i=0;i<gks.length;i++)for(let j=i+1;j<gks.length;j++){
+    const A=cen[gks[i]],B=cen[gks[j]];
+    let dx=A.x-B.x,dy=A.y-B.y,d=Math.sqrt(dx*dx+dy*dy)||1,want=A.r+B.r+crossGap();
+    if(d<want){const f=(want-d)*0.012,ux=dx/d,uy=dy/d;
+      gmap[gks[i]].forEach(n=>{n.vx=(n.vx||0)+ux*f;n.vy=(n.vy||0)+uy*f});
+      gmap[gks[j]].forEach(n=>{n.vx=(n.vx||0)-ux*f;n.vy=(n.vy||0)-uy*f})}}
   let energy=0;
   nodes.forEach(n=>{if(n===pinned){n.vx=0;n.vy=0;return}
     n.vx=((n.vx||0)+(cx-n.x)*0.002)*0.72;n.vy=((n.vy||0)+(cy-n.y)*0.002)*0.72;
     const mx=Math.max(-14,Math.min(14,n.vx)),my=Math.max(-14,Math.min(14,n.vy));
     n.x+=mx;n.y+=my;energy+=Math.abs(mx)+Math.abs(my)});
-  collide(nodes,pinned,3);
+  collide(nodes,pinned,10,true);
   draw();
   return energy;
 }
@@ -707,7 +816,7 @@ function runSim(pinned,untilStable){
   if(simRAF)cancelAnimationFrame(simRAF);
   let frames=0;
   const step=()=>{const en=simTick(pinned);frames++;
-    if(untilStable&&en<0.5||frames>240){simRAF=null;collide(nodes,null,60);draw();return}
+    if(untilStable&&en<0.5||frames>240){simRAF=null;collide(nodes,null,300,true);draw();return}
     simRAF=requestAnimationFrame(step)};
   simRAF=requestAnimationFrame(step);
 }
@@ -738,7 +847,7 @@ svg.addEventListener('pointermove',ev=>{
     ox=cx-(cx-pinchStart.ox)*ns/pinchStart.scale;oy=cy-(cy-pinchStart.oy)*ns/pinchStart.scale;scale=ns;draw();return}
   if(dragNode){const pt=toSVG(ev);dragMoved++;
     dragNode.x=(pt.x-ox)/scale-dragNode._dx;dragNode.y=(pt.y-oy)/scale-dragNode._dy;
-    collide(nodes,dragNode,2);draw();return}
+    collide(nodes,dragNode,10,true);draw();return}
   if(panStart){const r=svg.getBoundingClientRect();
     ox=panStart.ox+(ev.clientX-panStart.x)/r.width*VW;
     oy=panStart.oy+(ev.clientY-panStart.y)/r.height*VH;
@@ -807,7 +916,7 @@ function onResize(){clearTimeout(rszT);rszT=setTimeout(()=>{setHdr();fitSize();r
 addEventListener('resize',onResize);
 addEventListener('orientationchange',onResize);
 document.addEventListener('fullscreenchange',onResize);
-globalThis.__mapTest={layoutGraph,collide,simTick,fitSize,get nodes(){return nodes},get edges(){return edges},rebuild,
+globalThis.__mapTest={layoutGraph,collide,simTick,fitSize,placeGroupLabels,groupBoxes,nodeBox,grpKey,get nodes(){return nodes},get edges(){return edges},rebuild,
   get VW(){return VW},get VH(){return VH}};
 </script>
 """
@@ -918,6 +1027,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/trash": return self.trash_page(c, user)
         if path == "/map": return self.map_page(c, user, q)
         if path == "/crm": return self.crm_page(c, user)
+        if path == "/interviews": return self.interviews_page(c, user, q)
         if path == "/admin": return self.admin_page(c, user, q)
         if path == "/audit": return self.audit_page(c, user)
         if path.startswith("/export/"): return self.export(c, user, path[8:], q)
@@ -954,12 +1064,12 @@ class H(BaseHTTPRequestHandler):
         h = h.replace("fetch('/me'", "fetch('/scan-api/me'")
         nav = nav_html(user, "/scan")
         bar = ('<style>body{max-width:1160px!important;padding:0 16px 24px;box-sizing:border-box}'
-               'header.cmnav{background:#14532d;color:#fff;padding:10px 16px;margin:0 -16px 14px;'
+               'header.cmnav{background:#1e3a8a;color:#fff;padding:10px 16px;margin:0 -16px 14px;'
                'display:flex;gap:8px 16px;align-items:center;flex-wrap:wrap;'
                'font-family:-apple-system,sans-serif}'
                'header.cmnav a{color:#fff;text-decoration:none;white-space:nowrap;padding:4px 2px}'
                'header.cmnav a.active{font-weight:bold;border-bottom:3px solid #fbbf24}'
-               'header.cmnav .who{margin-left:auto;color:#d1fae5;font-size:13px;overflow-wrap:anywhere}'
+               'header.cmnav .who{margin-left:auto;color:#bfdbfe;font-size:13px;overflow-wrap:anywhere}'
                'header.cmnav button{background:#64748b;color:#fff;border:0;padding:7px 13px;border-radius:8px;cursor:pointer}'
                '@media(max-width:640px){body{padding:0 10px 20px}header.cmnav{gap:4px 10px;padding:8px 10px;margin:0 -10px 12px}'
                'header.cmnav .who{margin-left:0;width:100%}}'
@@ -1030,7 +1140,7 @@ class H(BaseHTTPRequestHandler):
         cats = ["客戶","供應商","合作夥伴","同業","其他"]; inds = ["塑膠","化工","機械","電子","貿易","其他"]
         tags = product_tags(c, user["id"])
         tag_opts = "".join(f'<option {"selected" if prod==t else ""} value="{esc(t)}">{esc(t)}（{n}）</option>' for t, n in sorted(tags.items()))
-        msg = f"<div class=card style='background:#dcfce7'>{esc(q['msg'])}</div>" if q.get("msg") else ""
+        msg = f"<div class=card style='background:#dbeafe'>{esc(q['msg'])}</div>" if q.get("msg") else ""
         body = msg + f"""<div class=card><form method=get><div class=row>
         <input name=q placeholder="搜尋姓名/公司/標籤/附件文字…" value="{esc(q.get('q',''))}">
         <select name=category><option value="">全部分類</option>{''.join(f'<option {"selected" if cat==x else ""}>{x}</option>' for x in cats)}</select>
@@ -1105,7 +1215,7 @@ class H(BaseHTTPRequestHandler):
                          f"<span class=mut>{esc(d['title'])} {esc(d['department'])}</span><br>"
                          f"{''.join(f'<span class=tag>{esc(t)}</span>' for t in d['labels'])}{product_badges(d['products'])}"
                          f"{self.quick_form(user, d['id'], '/')}</td>"
-                         f"<td>{esc(d['mobile'] or d['phone'])}<br><span class=mut>{esc(d['email'])}</span></td></tr>")
+                         f"<td>{esc(d['mobile'] or d['phone'])}<br><span class=mut>{em_text(d['email'])}</span></td></tr>")
             body += "</table></div>"
         if user["role"] != "viewer":
             body += """<div class=card><a class=btn href=/new>＋ 新增聯絡人</a>
@@ -1128,7 +1238,7 @@ class H(BaseHTTPRequestHandler):
             if f in ("address", "address_alt"):
                 qq = urllib.parse.quote(d[f])
                 v += f" <a href='https://maps.apple.com/?q={qq}'>導航</a> · <a href='https://www.google.com/maps/search/?api=1&query={qq}'>Google</a>"
-            if f == "email": v = f"<a href='mailto:{esc(d[f])}'>{v}</a>"
+            if f == "email": v = em_actions(d[f])
             if f in ("phone", "mobile"): v = f"<a href='tel:{esc(d[f])}'>{v}</a>"
             rows += f"<tr><th style='width:130px'>{LABELS[f]}</th><td>{v}</td></tr>"
         photo_items = [[lab, f"/photo/{owner}/{cid}/{side}"] for side, lab in (("front", "正面"), ("back", "背面"))
@@ -1183,7 +1293,7 @@ class H(BaseHTTPRequestHandler):
             <button>新增互動</button></form>"""
         if not irows: tl += "<p class=mut>尚無互動紀錄。</p>"
         for it in irows:
-            tl += f"<div style='border-left:3px solid #15803d;padding:6px 10px;margin:8px 0'><b>{esc(it['date'])}</b> <span class=tag>{esc(it['type'])}</span> {esc(it['content'])}"
+            tl += f"<div style='border-left:3px solid #2563eb;padding:6px 10px;margin:8px 0'><b>{esc(it['date'])}</b> <span class=tag>{esc(it['type'])}</span> {esc(it['content'])}"
             if it["next_step"] or it["next_date"]:
                 tl += f"<br><span class=mut>下一步：{esc(it['next_step'])} {esc(it['next_date'])}</span>"
             for a in att_map.get(it["id"], []):
@@ -1360,7 +1470,7 @@ class H(BaseHTTPRequestHandler):
         all_tags += sorted(t for t in tags if t not in all_tags)
         can_write = user["role"] != "viewer"
         msg = q.get("msg", "")
-        body = (f"<div class=card style='background:#dcfce7'>{esc(msg)}</div>" if msg else "")
+        body = (f"<div class=card style='background:#dbeafe'>{esc(msg)}</div>" if msg else "")
         body += "<div class=card><h2>產品興趣標籤</h2><p class=mut>點產品反查客戶清單；在聯絡人編輯頁勾選。標籤清單為你自己的池，可自行新增、改名、刪除（刪除會一併移除已標記聯絡人的該標籤）。</p><div class=row>"
         for t in all_tags:
             body += (f"<div class=card style='text-align:center;min-width:150px'>"
@@ -1644,7 +1754,7 @@ class H(BaseHTTPRequestHandler):
                 w = max(70, len(text) * 15 + 22); lh = 26
                 lx = max(w / 2 + 4, min(W - w / 2 - 4, cx)); ly = max(84, top - lh / 2 - 12)
                 out.append(f"<g class='grouplabel'><rect x='{lx - w / 2:.1f}' y='{ly - lh / 2:.1f}' width='{w:.1f}' height='{lh}' "
-                           f"rx='{lh / 2}' fill='#14532d' opacity='0.92'/>"
+                           f"rx='{lh / 2}' fill='#1e3a8a' opacity='0.92'/>"
                            f"<text x='{lx:.1f}' y='{ly + 5:.1f}' text-anchor='middle' font-size='14' font-weight='bold' fill='#fff'>{esc(text)}</text></g>")
         out.append("</svg>")
         return "".join(out)
@@ -1750,7 +1860,7 @@ class H(BaseHTTPRequestHandler):
                "<meta name=viewport content='width=device-width,initial-scale=1'>"
                f"<title>人脈地圖{'（去識別）' if anon else ''}</title>"
                "<style>body{margin:0;font-family:sans-serif;background:#fffdf8}"
-               "#bar{padding:8px 12px;background:#14532d;color:#fff}"
+               "#bar{padding:8px 12px;background:#1e3a8a;color:#fff}"
                "button{padding:6px 12px;border:0;border-radius:6px;cursor:pointer}"
                "#wrap{overflow:auto}#stage{transform-origin:0 0}svg{display:block;max-width:none}</style></head><body>"
                "<div id=bar><b>人脈地圖</b> <button onclick='zoom(1.25)'>＋ 放大</button> "
@@ -1821,6 +1931,206 @@ class H(BaseHTTPRequestHandler):
         {f"<p>綁定碼：<b>{esc(code['code'])}</b>（10 分鐘有效，傳給 bot 完成綁定）</p>" if code else ''}
         <form method=post action=/crm/test-email style='margin-top:8px'><input type=hidden name=csrf value="{esc(user['_csrf'])}"><button class=gray>寄測試彙整 Email</button></form></div>"""
         self.send_html(page("CRM", body, user))
+
+    def _interview_rows(self, c, user, scope="own", q="", itype="", dfrom="", dto="", ids=None):
+        # ids: [(owner_id, interaction_id)]；非管理員強制只查自己池，管理員 scope=all 才跨池
+        where = ["i.deleted_at IS NULL", "ct.deleted_at IS NULL"]
+        args = []
+        if not (user["role"] == "admin" and scope == "all"):
+            where.append("i.owner_id=?"); args.append(user["id"])
+        if ids is not None:
+            if not ids: return []
+            where.append("(" + " OR ".join("(i.owner_id=? AND i.id=?)" for _ in ids) + ")")
+            for oid, iid in ids: args += [oid, iid]
+        if itype:
+            where.append("i.type=?"); args.append(itype)
+        if dfrom:
+            where.append("i.date>=?"); args.append(dfrom)
+        if dto:
+            where.append("i.date<=?"); args.append(dto)
+        if q:
+            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            where.append("(ct.name LIKE ? ESCAPE '\\' OR ct.company LIKE ? ESCAPE '\\' OR i.content LIKE ? ESCAPE '\\' "
+                         "OR EXISTS (SELECT 1 FROM attachments a WHERE a.interaction_id=i.id AND a.owner_id=i.owner_id "
+                         "AND a.deleted_at IS NULL AND (a.filename LIKE ? ESCAPE '\\' OR a.text LIKE ? ESCAPE '\\')))")
+            args += [like] * 5
+        rows = c.execute(
+            "SELECT i.id iid,i.owner_id,i.contact_id,i.type,i.date,i.content,i.next_step,i.next_date,"
+            "ct.name,ct.company,u.email owner_email FROM interactions i "
+            "JOIN contacts ct ON ct.owner_id=i.owner_id AND ct.id=i.contact_id "
+            "JOIN users u ON u.id=i.owner_id WHERE " + " AND ".join(where) +
+            " ORDER BY i.date DESC,i.id DESC LIMIT 1000", args).fetchall()
+        out = []
+        for r in rows:
+            atts = c.execute("SELECT filename,size,created,extract_status,text FROM attachments "
+                             "WHERE owner_id=? AND interaction_id=? AND deleted_at IS NULL ORDER BY id",
+                             (r["owner_id"], r["iid"])).fetchall()
+            d = dict(r); d["attachments"] = [dict(a) for a in atts]; out.append(d)
+        return out
+
+    def interviews_page(self, c, user, q):
+        scope = "all" if (user["role"] == "admin" and q.get("scope") == "all") else "own"
+        kw = q.get("q", "").strip(); itype = q.get("type", "")
+        dfrom = q.get("from", ""); dto = q.get("to", "")
+        rows = self._interview_rows(c, user, scope, kw, itype, dfrom, dto)
+        scope_html = ""
+        if user["role"] == "admin":
+            scope_html = ("<select name=scope style='width:auto;margin:0'>"
+                          f"<option value=own {'selected' if scope=='own' else ''}>我的池</option>"
+                          f"<option value=all {'selected' if scope=='all' else ''}>全池（管理員）</option></select>")
+        body = f"""<div class=card><h2>客戶訪談紀錄</h2>
+        <p class=mut>跨聯絡人互動紀錄；勾選多筆後一次匯出 MD 或 Excel（含附件蒸餾文字）。範圍：{'全池（管理員）' if scope=='all' else '我的池'}；唯讀者可匯出自己可見範圍，匯出留稽核。</p>
+        <form method=get action=/interviews><div class=row>
+        <input name=q placeholder="搜尋姓名/公司/內容/附件文字…" value="{esc(kw)}">
+        <select name=type><option value="">全部類型</option>{''.join(f'<option {"selected" if itype==t else ""}>{t}</option>' for t in ITYPES)}</select>
+        <label class=mut>起<input type=date name=from value="{esc(dfrom)}"></label>
+        <label class=mut>訖<input type=date name=to value="{esc(dto)}"></label>
+        </div>{scope_html} <button>篩選</button> <span class=mut>共 {len(rows)} 筆</span></form></div>"""
+        body += f"""<div class=card>
+        <label><input type=checkbox id=selall style='width:auto'> 全選（目前清單 {len(rows)} 筆）</label>
+        <span class=mut id=selcount>已選 0 筆</span>
+        <form method=post action=/interviews/export id=exportform style='display:inline-flex;gap:6px;margin-left:10px;flex-wrap:wrap'>
+        <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=ids id=exportids>
+        <input type=hidden name=scope value="{scope}">
+        <button name=fmt value=md>匯出 MD</button>
+        <button name=fmt value=xlsx class=gray>匯出 Excel</button></form>
+        <table><tr><th style='width:28px'></th><th>日期</th><th>聯絡人</th><th>類型</th><th>內容</th><th>下一步</th><th>附件</th></tr>"""
+        for r in rows:
+            att = "<br>".join(f"📎 {esc(a['filename'])}" for a in r["attachments"]) or "<span class=mut>—</span>"
+            owner_note = f"<br><span class=mut>{esc(r['owner_email'])}</span>" if scope == "all" else ""
+            body += (f"<tr><td><input type=checkbox class=selbox value='{r['owner_id']}:{r['iid']}' style='width:auto'></td>"
+                     f"<td>{esc(r['date'])}</td>"
+                     f"<td><a href='/c/{esc(r['contact_id'])}'><b>{esc(r['name'])}</b></a><br><span class=mut>{esc(r['company'])}</span>{owner_note}</td>"
+                     f"<td><span class=tag>{esc(r['type'])}</span></td>"
+                     f"<td>{esc(r['content'])}</td>"
+                     f"<td>{esc(r['next_step'])}<br><span class=mut>{esc(r['next_date'])}</span></td>"
+                     f"<td>{att}</td></tr>")
+        body += """</table>
+        <script>
+        const boxes=()=>[...document.querySelectorAll('.selbox')];
+        function upd(){const sel=boxes().filter(b=>b.checked);
+          document.getElementById('selcount').textContent='已選 '+sel.length+' 筆';
+          document.getElementById('exportids').value=sel.map(b=>b.value).join(',')}
+        document.addEventListener('change',e=>{
+          if(e.target.id==='selall')boxes().forEach(b=>b.checked=e.target.checked);
+          upd()});
+        document.getElementById('exportform').addEventListener('submit',e=>{upd();
+          if(!boxes().some(b=>b.checked)){e.preventDefault();alert('請先勾選訪談紀錄')}});
+        </script></div>"""
+        self.send_html(page("訪談紀錄", body, user))
+
+    def _xlsx_bytes(self, headers, rows):
+        # 零相依 xlsx：inlineStr 儲存格；Excel 單格上限 32767 字，超限截斷並明列
+        def col(n):
+            s = ""
+            n += 1
+            while n:
+                n, r = divmod(n - 1, 26); s = chr(65 + r) + s
+            return s
+        def cell(ref, v, style=""):
+            v = "" if v is None else str(v)
+            if len(v) > 32000:
+                v = v[:32000] + f"\n…（附件文字過長，Excel 單格上限截斷，原長 {len(v)} 字；全文請匯出 MD）"
+            v = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", v)
+            return f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">{html.escape(v)}</t></is></c>'
+        widths = [12, 16, 22, 10, 50, 30, 13, 30, 70, 22]
+        cols = "".join(f'<col min="{i+1}" max="{i+1}" width="{w}" customWidth="1"/>' for i, w in enumerate(widths))
+        trs = ["<row r=\"1\">" + "".join(cell(f"{col(i)}1", h, ' s="1"') for i, h in enumerate(headers)) + "</row>"]
+        for ri, row in enumerate(rows, start=2):
+            trs.append(f'<row r="{ri}">' + "".join(cell(f"{col(ci)}{ri}", v) for ci, v in enumerate(row)) + "</row>")
+        sheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                 '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                 f'<cols>{cols}</cols><sheetViews><sheetView workbookViewId="0">'
+                 '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+                 f'<sheetData>{"".join(trs)}</sheetData>'
+                 f'<autoFilter ref="A1:{col(len(headers)-1)}{len(rows)+1}"/></worksheet>')
+        styles = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                  '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+                  '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+                  '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+                  '<fill><patternFill patternType="gray125"/></fill></fills>'
+                  '<borders count="1"><border/></borders>'
+                  '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>'
+                  '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" applyFont="1"/></cellXfs></styleSheet>')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>')
+            z.writestr("_rels/.rels",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+            z.writestr("xl/workbook.xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="客戶訪談紀錄" sheetId="1" r:id="rId1"/></sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>')
+            z.writestr("xl/styles.xml", styles)
+            z.writestr("xl/worksheets/sheet1.xml", sheet)
+        return buf.getvalue()
+
+    def interviews_export(self, c, user, f):
+        fmt = str(f.get("fmt", ""))
+        if fmt not in ("md", "xlsx"):
+            return self.send_html(page("錯誤", "<div class=card>匯出格式不正確</div>", user), 400)
+        scope = "all" if (user["role"] == "admin" and f.get("scope") == "all") else "own"
+        ids = []
+        for part in str(f.get("ids", "")).split(","):
+            m = re.fullmatch(r"(\d+):(\d+)", part.strip())
+            if m: ids.append((int(m.group(1)), int(m.group(2))))
+        ids = list(dict.fromkeys(ids))[:1000]
+        if not ids:
+            return self.send_html(page("錯誤", "<div class=card>未勾選任何訪談紀錄</div>", user), 400)
+        rows = self._interview_rows(c, user, scope, ids=ids)
+        if not rows:
+            return self.send_html(page("錯誤", "<div class=card>勾選紀錄不存在或不在可匯出範圍</div>", user), 400)
+        audit(c, user["email"], "interview_export", fmt,
+              f"scope={scope} count={len(rows)} ids={','.join(str(r['owner_id'])+':'+str(r['iid']) for r in rows)}")
+        c.commit()
+        stamp = now().strftime("%Y%m%d-%H%M")
+        scope_label = "全池（管理員）" if scope == "all" else "我的池"
+        if fmt == "md":
+            out = [f"# 客戶訪談紀錄", "", f"- 匯出時間：{ts()}", f"- 範圍：{scope_label}",
+                   f"- 筆數：{len(rows)}", ""]
+            for r in rows:
+                out += [f"## {r['date']} {r['name']}（{r['company']}）", "",
+                        f"- 類型：{r['type']}", f"- 內容：{r['content']}"]
+                if r["next_step"] or r["next_date"]:
+                    out.append(f"- 下一步：{r['next_step']} {r['next_date']}".rstrip())
+                if scope == "all":
+                    out.append(f"- 所屬池：{r['owner_email']}")
+                out.append("")
+                if r["attachments"]:
+                    for a in r["attachments"]:
+                        out += [f"### 附件：{a['filename']}", "",
+                                f"（{fmt_size(a['size'])} · {(a['created'] or '')[:10]} · {a['extract_status']}）", "",
+                                a["text"] or "（無文字）", ""]
+                else:
+                    out += ["（無附件）", ""]
+            return self.send_bytes("\n".join(out).encode(), "text/markdown; charset=utf-8",
+                                   f"客戶訪談紀錄-{stamp}.md")
+        headers = ["日期", "姓名", "公司", "類型", "內容", "下一步", "下一步日期", "附件檔名", "附件文字", "所屬池"]
+        xrows = []
+        for r in rows:
+            att_names = "\n".join(a["filename"] for a in r["attachments"])
+            att_text = "\n\n".join(f"【{a['filename']}】\n{a['text'] or '（無文字）'}" for a in r["attachments"])
+            xrows.append([r["date"], r["name"], r["company"], r["type"], r["content"],
+                          r["next_step"], r["next_date"], att_names, att_text, r["owner_email"]])
+        return self.send_bytes(self._xlsx_bytes(headers, xrows),
+                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               f"客戶訪談紀錄-{stamp}.xlsx")
 
     def admin_page(self, c, user, q):
         if user["role"] != "admin": return self.send_html(page("權限", "<div class=card>僅管理員。</div>", user), 403)
@@ -1971,7 +2281,7 @@ class H(BaseHTTPRequestHandler):
             ck = SimpleCookie(self.headers.get("Cookie", ""))
             if "session" in ck: c.execute("DELETE FROM sessions WHERE token_hash=?", (sha(ck["session"].value),)); c.commit()
             return self.redirect("/", {"Set-Cookie": "session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"})
-        if user["role"] == "viewer" and path not in ("/crm/bind-code",):
+        if user["role"] == "viewer" and path not in ("/crm/bind-code", "/interviews/export"):
             return self.send_html(page("權限", "<div class=card>唯讀者不可修改。</div>", user), 403)
         if path == "/batch-grade":
             grade = str(f.get("grade", ""))
@@ -2032,6 +2342,8 @@ class H(BaseHTTPRequestHandler):
             return self.product_tag_post(c, user, path, f)
         if path in ("/interaction/save", "/interaction/delete", "/attachment/delete"):
             return self.interaction_post(c, user, path, f)
+        if path == "/interviews/export":
+            return self.interviews_export(c, user, f)
         if path == "/crm/bind-code":
             code = f"{secrets.randbelow(900000)+100000}"
             c.execute("DELETE FROM bind_codes WHERE user_id=?", (user["id"],))

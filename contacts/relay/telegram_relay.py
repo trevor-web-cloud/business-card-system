@@ -25,9 +25,9 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.path.join(BASE, "state.json")
 TG = os.path.expanduser(
     "~/workspace/custom-connectors/custom.telegram/bin/telegram.py")
-SSH = ["ssh", "-i", os.path.expanduser("~/.ssh/oracle-osaka"),
+SSH = ["ssh", "-i", os.path.expanduser("~/.ssh/your-server"),
        "-o", "ProxyCommand=python3 " + os.path.expanduser(
-           "~/workspace/oracle-osaka/ssh_proxy.py") + " %h %p",
+           "~/workspace/your-server/ssh_proxy.py") + " %h %p",
        "-o", "StrictHostKeyChecking=accept-new",
        "-o", "ConnectTimeout=30", "ubuntu@203.0.113.10"]
 REMOTE = ("sudo bash -c 'set -a; . /etc/contacts-manager.env; "
