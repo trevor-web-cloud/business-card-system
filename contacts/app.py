@@ -132,7 +132,7 @@ function layoutGraph(ns,es){
   es.forEach(e=>{if(deg[e.a]!=null)deg[e.a]++;if(deg[e.b]!=null)deg[e.b]++});
   const sorted=ns.slice().sort((a,b)=>deg[b.id]-deg[a.id]||String(a.name).localeCompare(String(b.name),'zh-Hant'));
   const cx=VW/2,cy=VH/2,stretch=MOBILE?0.8:1.35;
-  sorted.forEach((n,i)=>{if(n.me){n.x=cx;n.y=cy}else{const r=[120,190,260][i%3],a=i/Math.max(sorted.length,1)*Math.PI*2-Math.PI/2;
+  sorted.forEach((n,i)=>{if(n.me){n.x=cx;n.y=cy}else{const r=[170,260,350][i%3],a=i/Math.max(sorted.length,1)*Math.PI*2-Math.PI/2;
     n.x=cx+Math.cos(a)*r*stretch;n.y=cy+Math.sin(a)*r}n.vx=0;n.vy=0;n.deg=deg[n.id];
     n.r=n.me?18:(n.external?12:13+Math.min(deg[n.id],10)*1.3)});
   const idx={};ns.forEach(n=>idx[n.id]=n);
@@ -140,28 +140,33 @@ function layoutGraph(ns,es){
   for(let it=0;it<iters;it++){const cool=1-it/iters;
     for(let i=0;i<ns.length;i++)for(let j=i+1;j<ns.length;j++){const a=ns[i],b=ns[j];
       let dx=a.x-b.x,dy=a.y-b.y,d2=dx*dx+dy*dy||1,d=Math.sqrt(d2);
-      const f=Math.min(9000/d2,2.5)*cool;a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f}
+      const f=Math.min(22000/d2,5)*cool;a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f}
     es.forEach(e=>{const a=idx[e.a],b=idx[e.b];if(!a||!b)return;
       let dx=b.x-a.x,dy=b.y-a.y,d=Math.sqrt(dx*dx+dy*dy)||1;
-      const rest=(a.me||b.me)?210:Math.max(95,175-e.weight*9),f=(d-rest)*0.045*cool;
+      const rest=(a.me||b.me)?260:Math.max(130,230-e.weight*10),f=(d-rest)*0.02*cool;
       a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f});
-    ns.forEach(n=>{n.vx+=(cx-n.x)*0.004*cool;n.vy+=(cy-n.y)*0.004*cool;
+    ns.forEach(n=>{n.vx+=(cx-n.x)*0.002*cool;n.vy+=(cy-n.y)*0.002*cool;
       n.vx*=0.72;n.vy*=0.72;
       n.x+=Math.max(-14,Math.min(14,n.vx));n.y+=Math.max(-14,Math.min(14,n.vy))})}
-  collide(ns,null,40);
+  collide(ns,null,90);
   // 等比塞框（留白60、放大上限3）
   let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
   ns.forEach(n=>{minx=Math.min(minx,n.x-n.r);maxx=Math.max(maxx,n.x+n.r);miny=Math.min(miny,n.y-n.r);maxy=Math.max(maxy,n.y+n.r+16)});
   const s=Math.min(3,(VW-120)/Math.max(maxx-minx,1),(VH-120)/Math.max(maxy-miny,1));
   const ox0=(VW-(maxx-minx)*s)/2-minx*s, oy0=(VH-(maxy-miny)*s)/2-miny*s;
   ns.forEach(n=>{n.x=n.x*s+ox0;n.y=n.y*s+oy0});
+  for(let k=0;k<8;k++){collide(ns,null,30);
+    ns.forEach(n=>{n.x=Math.max(n.r+34,Math.min(VW-n.r-34,n.x));
+      n.y=Math.max(n.r+18,Math.min(VH-n.r-24,n.y))})}
+  collide(ns,null,60);
   return ns;
 }
-// 碰撞避讓：節點＋標籤不重疊（最小間距 r1+r2+14）
+// 碰撞避讓：節點＋標籤不重疊（有效半徑含標籤半寬，最小間距 effA+effB+34）
+function effR(n){return Math.max(n.r+18,Math.min(String(n.name||'').length,9)*7.5)}
 function collide(ns,pinned,rounds){
   for(let k=0;k<rounds;k++){let moved=0;
     for(let i=0;i<ns.length;i++)for(let j=i+1;j<ns.length;j++){const a=ns[i],b=ns[j];
-      let dx=b.x-a.x,dy=b.y-a.y,d=Math.sqrt(dx*dx+dy*dy),min=a.r+b.r+14;
+      let dx=b.x-a.x,dy=b.y-a.y,d=Math.sqrt(dx*dx+dy*dy),min=effR(a)+effR(b)+34;
       if(d<min){if(d<0.01){dx=(i-j)||1;dy=1;d=Math.sqrt(dx*dx+dy*dy)}
         const push=(min-d)/2,ux=dx/d,uy=dy/d;
         if(a!==pinned){a.x-=ux*push;a.y-=uy*push}
@@ -212,17 +217,17 @@ function draw(){
   edges.forEach(e=>{const a=by[e.a],b=by[e.b];if(!a||!b)return;
     const dim=selected&&!(neigh.has(e.a)&&neigh.has(e.b));
     const selfOnly=e.kinds.length===1&&e.kinds[0]==='self';
-    s+=`<line x1=${a.x} y1=${a.y} x2=${b.x} y2=${b.y} stroke='${e.color}' stroke-width=${selfOnly?1:Math.min(1.2+0.55*e.weight,4.5)} ${e.dash?"stroke-dasharray='6 5'":''} opacity=${dim?0.08:(selfOnly?0.45:0.75)}><title>${escJ(e.reasons.join('；'))}</title></line>`});
+    s+=`<line x1='${a.x}' y1='${a.y}' x2='${b.x}' y2='${b.y}' stroke='${e.color}' stroke-width='${selfOnly?1:Math.min(1.2+0.55*e.weight,4.5)}' ${e.dash?"stroke-dasharray='6 5'":''} opacity='${dim?0.08:(selfOnly?0.45:0.75)}'><title>${escJ(e.reasons.join('；'))}</title></line>`});
   nodes.forEach(n=>{
     const dim=selected&&!neigh.has(n.id);
     let inner='';
-    if(n.me){inner=`<circle cx=${n.x} cy=${n.y} r=18 fill='#d97706' stroke='#fff' stroke-width=2/><text x=${n.x} y=${n.y+5} text-anchor=middle font-size=15 fill='#fff' font-weight=bold>我</text>`}
-    else if(n.external){inner=`<circle cx=${n.x} cy=${n.y} r=12 fill='#fffdf8' stroke='#7c3aed' stroke-dasharray='4 3' stroke-width=2/><text x=${n.x} y=${n.y+4} text-anchor=middle font-size=11 fill='#7c3aed' font-weight=bold>${escJ((n.name||'?').slice(0,1))}</text>`}
-    else if(n.front){inner=`<defs><clipPath id='cp-${escJ(n.id)}'><circle cx=${n.x} cy=${n.y} r=${n.r}/></clipPath></defs><image href='/photo/${n.owner}/${escJ(n.id)}/front' x=${n.x-n.r*1.5} y=${n.y-n.r} width=${n.r*3} height=${n.r*2} preserveAspectRatio='xMidYMid slice' clip-path='url(#cp-${escJ(n.id)})'/><circle cx=${n.x} cy=${n.y} r=${n.r} fill='none' stroke='${ringColor(n)}' stroke-width=${selected===n.id?3.5:2.5}/>`}
-    else{inner=`<circle cx=${n.x} cy=${n.y} r=${n.r} fill='${ringColor(n)}' stroke='${selected===n.id?'#111':'#fff'}' stroke-width=${selected===n.id?3.5:1.5}/><text x=${n.x} y=${n.y+4} text-anchor=middle font-size=${MOBILE?16:12} fill='#fff' font-weight=bold>${escJ((n.name||'?').slice(0,1))}</text>`}
+    if(n.me){inner=`<circle cx='${n.x}' cy='${n.y}' r='18' fill='#d97706' stroke='#fff' stroke-width='2'/><text x='${n.x}' y='${n.y+5}' text-anchor='middle' font-size='15' fill='#fff' font-weight='bold'>我</text>`}
+    else if(n.external){inner=`<circle cx='${n.x}' cy='${n.y}' r='12' fill='#fffdf8' stroke='#7c3aed' stroke-dasharray='4 3' stroke-width='2'/><text x='${n.x}' y='${n.y+4}' text-anchor='middle' font-size='11' fill='#7c3aed' font-weight='bold'>${escJ((n.name||'?').slice(0,1))}</text>`}
+    else if(n.front){inner=`<defs><clipPath id='cp-${escJ(n.id)}'><circle cx='${n.x}' cy='${n.y}' r='${n.r}'/></clipPath></defs><image href='/photo/${n.owner}/${escJ(n.id)}/front' x='${n.x-n.r*1.5}' y='${n.y-n.r}' width='${n.r*3}' height='${n.r*2}' preserveAspectRatio='xMidYMid slice' clip-path='url(#cp-${escJ(n.id)})'/><circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='none' stroke='${ringColor(n)}' stroke-width='${selected===n.id?3.5:2.5}'/>`}
+    else{inner=`<circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='${ringColor(n)}' stroke='${selected===n.id?'#111':'#fff'}' stroke-width='${selected===n.id?3.5:1.5}'/><text x='${n.x}' y='${n.y+4}' text-anchor='middle' font-size='${MOBILE?16:12}' fill='#fff' font-weight='bold'>${escJ((n.name||'?').slice(0,1))}</text>`}
     const label=(showLabels&&(nodes.length<=60||selected===n.id||neigh.has(n.id)||(n.deg||0)>=4))
-      ?`<text x=${n.x} y=${n.y+n.r+15} text-anchor=middle font-size=${MOBILE?18:13} style='paint-order:stroke;stroke:#fffdf8;stroke-width:3'>${escJ(String(n.name||'').slice(0,9))}</text>`:'';
-    s+=`<g data-id='${escJ(n.id)}' opacity=${dim?0.25:1} style='cursor:grab'>${inner}${label}<title>${escJ(n.company||'')}</title></g>`});
+      ?`<text x='${n.x}' y='${n.y+n.r+15}' text-anchor='middle' font-size='${MOBILE?18:13}' fill='#1c2733' style='paint-order:stroke;stroke:#fffdf8;stroke-width:3'>${escJ(String(n.name||'').slice(0,9))}</text>`:'';
+    s+=`<g data-id='${escJ(n.id)}' opacity='${dim?0.25:1}' style='cursor:grab'>${inner}${label}<title>${escJ(n.company||'')}</title></g>`});
   svg.innerHTML=`<g transform='translate(${ox},${oy}) scale(${scale})'>${s}</g>`;
   svg.querySelectorAll('g[data-id]').forEach(g=>{g.addEventListener('pointerdown',ev=>startDrag(ev,by[g.dataset.id]))});
 }
@@ -250,10 +255,10 @@ function simTick(pinned){
   const cx=VW/2,cy=VH/2;
   for(let i=0;i<nodes.length;i++)for(let j=i+1;j<nodes.length;j++){const a=nodes[i],b=nodes[j];
     let dx=a.x-b.x,dy=a.y-b.y,d2=dx*dx+dy*dy||1,d=Math.sqrt(d2);
-    const f=Math.min(9000/d2,2.5)*0.6;a.vx=(a.vx||0)+dx/d*f;a.vy=(a.vy||0)+dy/d*f;b.vx=(b.vx||0)-dx/d*f;b.vy=(b.vy||0)-dy/d*f}
+    const f=Math.min(22000/d2,5)*0.6;a.vx=(a.vx||0)+dx/d*f;a.vy=(a.vy||0)+dy/d*f;b.vx=(b.vx||0)-dx/d*f;b.vy=(b.vy||0)-dy/d*f}
   edges.forEach(e=>{const a=by[e.a],b=by[e.b];if(!a||!b)return;
     let dx=b.x-a.x,dy=b.y-a.y,d=Math.sqrt(dx*dx+dy*dy)||1;
-    const rest=(a.me||b.me)?210:Math.max(95,175-e.weight*9),f=(d-rest)*0.03;
+    const rest=(a.me||b.me)?260:Math.max(130,230-e.weight*10),f=(d-rest)*0.03;
     a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f});
   let energy=0;
   nodes.forEach(n=>{if(n===pinned){n.vx=0;n.vy=0;return}
