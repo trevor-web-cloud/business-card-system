@@ -18,9 +18,12 @@ INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@example.com").lower()
 SCANNER_URL = os.environ.get("SCANNER_URL", "http://127.0.0.1:8080")
 TZ = timezone(timedelta(hours=8))
-FIELDS = ["name","name_alt","name_alt_lang","company","title","department","phone","extension","mobile","fax","email","website","address","address_alt","address_alt_lang","notes","category","industry","met_at","met_via","birthday","last_contact","tracking_status","tracking_note","next_contact"]
-LABELS = {"name":"姓名","name_alt":"第二語系姓名","name_alt_lang":"第二語系","company":"公司","title":"職稱","department":"部門","phone":"電話","extension":"分機","mobile":"手機","fax":"傳真","email":"Email","website":"網站","address":"地址","address_alt":"第二語系地址","address_alt_lang":"地址語系","notes":"備註","category":"分類","industry":"產業","met_at":"認識場合","met_via":"介紹人","birthday":"生日","last_contact":"最後聯絡日","tracking_status":"追蹤狀態","tracking_note":"追蹤備註","next_contact":"下次聯絡日"}
+FIELDS = ["name","name_alt","name_alt_lang","company","title","department","phone","extension","mobile","fax","email","website","address","address_alt","address_alt_lang","notes","category","industry","grade","met_at","met_via","birthday","last_contact","tracking_status","tracking_note","next_contact"]
+LABELS = {"name":"姓名","name_alt":"第二語系姓名","name_alt_lang":"第二語系","company":"公司","title":"職稱","department":"部門","phone":"電話","extension":"分機","mobile":"手機","fax":"傳真","email":"Email","website":"網站","address":"地址","address_alt":"第二語系地址","address_alt_lang":"地址語系","notes":"備註","category":"分類","industry":"產業","grade":"客戶分級","met_at":"認識場合","met_via":"介紹人","birthday":"生日","last_contact":"最後聯絡日","tracking_status":"追蹤狀態","tracking_note":"追蹤備註","next_contact":"下次聯絡日"}
 ROLES = {"admin":"管理員","editor":"編輯者","viewer":"唯讀者"}
+GRADES = ["A", "B", "C"]
+ITYPES = ["拜訪", "電話", "郵件", "展會", "認識", "其他"]
+GRADE_BADGE = {"A": "#b91c1c", "B": "#d97706", "C": "#64748b"}
 
 def now(): return datetime.now(TZ)
 def ts(): return now().isoformat(timespec="seconds")
@@ -46,12 +49,19 @@ def init_db():
     CREATE TABLE IF NOT EXISTS notify_queue(id INTEGER PRIMARY KEY, user_id INTEGER, kind TEXT, text TEXT, created TEXT, sent INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS bind_codes(code TEXT PRIMARY KEY, user_id INTEGER, expires REAL);
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS interactions(id INTEGER PRIMARY KEY, owner_id INTEGER, contact_id TEXT, type TEXT, date TEXT, content TEXT, next_step TEXT DEFAULT '', next_date TEXT DEFAULT '', created TEXT, updated TEXT, deleted_at TEXT);
     """)
     qcols = [r[1] for r in c.execute("PRAGMA table_info(notify_queue)")]
     if "attempts" not in qcols: c.execute("ALTER TABLE notify_queue ADD COLUMN attempts INTEGER DEFAULT 0")
     cols = [r[1] for r in c.execute("PRAGMA table_info(contacts)")]
     for f in FIELDS:
         if f not in cols: c.execute(f"ALTER TABLE contacts ADD COLUMN {f} TEXT DEFAULT ''")
+    # 回填建檔互動：無任何互動的聯絡人補一筆（日期用建檔日）
+    for r in c.execute("SELECT owner_id,id,met_at,created FROM contacts WHERE deleted_at IS NULL").fetchall():
+        if not c.execute("SELECT 1 FROM interactions WHERE owner_id=? AND contact_id=?", (r["owner_id"], r["id"])).fetchone():
+            c.execute("INSERT INTO interactions(owner_id,contact_id,type,date,content,created,updated) VALUES(?,?,?,?,?,?,?)",
+                      (r["owner_id"], r["id"], "認識", (r["created"] or ts())[:10],
+                       f"認識於 {r['met_at']}" if r["met_at"] else "名片建檔", ts(), ts()))
     if not c.execute("SELECT 1 FROM users WHERE email=?", (ADMIN_EMAIL,)).fetchone():
         c.execute("INSERT INTO users(email,role,created) VALUES(?,?,?)", (ADMIN_EMAIL, "admin", ts()))
     c.commit(); c.close()
@@ -70,6 +80,44 @@ def contact_dict(r):
     try: d["labels"] = json.loads(d.get("labels") or "[]")
     except Exception: d["labels"] = []
     return d
+
+def parse_date(v):
+    try: return datetime.strptime(str(v)[:10], "%Y-%m-%d").date()
+    except Exception: return None
+
+def crm_thresholds(c):
+    out = {"A": 30, "B": 90, "C": 180, "": 90}
+    for g in ("A", "B", "C", ""):
+        r = c.execute("SELECT v FROM settings WHERE k=?", (f"crm_days_{g or 'default'}",)).fetchone()
+        if r:
+            try: out[g] = max(1, int(r["v"]))
+            except Exception: pass
+    return out
+
+def grade_badge(g):
+    if g not in GRADE_BADGE: return ""
+    return f"<span class=tag style='background:{GRADE_BADGE[g]};color:#fff'>{g} 級</span>"
+
+def add_interaction(c, owner, cid, itype, date, content, next_step="", next_date=""):
+    cur = c.execute("INSERT INTO interactions(owner_id,contact_id,type,date,content,next_step,next_date,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (owner, cid, itype, date, content, next_step, next_date, ts(), ts()))
+    sync_contact_crm(c, owner, cid, prefer_next=next_date or None, next_step=next_step)
+    return cur.lastrowid
+
+def sync_contact_crm(c, owner, cid, prefer_next=None, next_step=""):
+    r = c.execute("SELECT last_contact,next_contact FROM contacts WHERE owner_id=? AND id=?", (owner, cid)).fetchone()
+    if not r: return
+    dates = [x[0] for x in c.execute("SELECT date FROM interactions WHERE owner_id=? AND contact_id=? AND deleted_at IS NULL", (owner, cid)) if x[0]]
+    last = max(dates) if dates else r["last_contact"]
+    if r["last_contact"] and (not last or r["last_contact"] > last) and not dates: last = r["last_contact"]
+    nxts = [x[0] for x in c.execute("SELECT next_date FROM interactions WHERE owner_id=? AND contact_id=? AND deleted_at IS NULL AND next_date<>''", (owner, cid))]
+    nxt = prefer_next or (min(nxts) if nxts else r["next_contact"])
+    if next_step:
+        c.execute("UPDATE contacts SET last_contact=?,next_contact=?,tracking_note=?,updated=? WHERE owner_id=? AND id=?",
+                  (last or "", nxt or "", next_step, ts(), owner, cid))
+    else:
+        c.execute("UPDATE contacts SET last_contact=?,next_contact=?,updated=? WHERE owner_id=? AND id=?",
+                  (last or "", nxt or "", ts(), owner, cid))
 
 def photo_path(owner, cid, side):
     return os.path.join(PHOTOS, str(owner), f"{cid}-{side}.jpg")
@@ -298,7 +346,7 @@ function draw(){
     else if(n.front){inner=`<defs><clipPath id='cp-${escJ(n.id)}'><circle cx='${n.x}' cy='${n.y}' r='${n.r}'/></clipPath></defs><image href='/photo/${n.owner}/${escJ(n.id)}/front' x='${n.x-n.r*1.5}' y='${n.y-n.r}' width='${n.r*3}' height='${n.r*2}' preserveAspectRatio='xMidYMid slice' clip-path='url(#cp-${escJ(n.id)})'/><circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='none' stroke='${ringColor(n)}' stroke-width='${selected===n.id?3.5:2.5}'/>`}
     else{inner=`<circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='${ringColor(n)}' stroke='${selected===n.id?'#111':'#fff'}' stroke-width='${selected===n.id?3.5:1.5}'/><text x='${n.x}' y='${n.y+4}' text-anchor='middle' font-size='${MOBILE?16:11}' fill='#fff' font-weight='bold'>${escJ((n.name||'?').slice(0,1))}</text>`}
     const label=(showLabels&&(nodes.length<=60||selected===n.id||neigh.has(n.id)||(n.deg||0)>=4))
-      ?`<text x='${n.x}' y='${n.y+n.r+15}' text-anchor='middle' font-size='${MOBILE?18:11}' fill='#1c2733' style='paint-order:stroke;stroke:#fffdf8;stroke-width:3'>${escJ(String(n.name||'').slice(0,9))}</text>`:'';
+      ?`<text x='${n.x}' y='${n.y+n.r+15}' text-anchor='middle' font-size='${MOBILE?18:11}' fill='#1c2733' style='paint-order:stroke;stroke:#fffdf8;stroke-width:3'>${escJ(String(n.name||'').slice(0,9)+(n.grade?' ['+n.grade+']':''))}</text>`:'';
     s+=`<g data-id='${escJ(n.id)}' opacity='${dim?0.25:1}' style='cursor:grab'>${inner}${label}<title>${escJ(n.company||'')}</title></g>`});
   svg.innerHTML=`<g transform='translate(${ox},${oy}) scale(${scale})'>${s}</g>`;
   svg.querySelectorAll('g[data-id]').forEach(g=>{g.addEventListener('pointerdown',ev=>startDrag(ev,by[g.dataset.id]))});
@@ -313,7 +361,7 @@ function showPop(n){
     .map(e=>{const o=by[e.a===n.id?e.b:e.a];return o?escJ(o.name)+'：'+escJ(e.reasons.join('；')):''}).filter(Boolean).join('<br>');
   document.getElementById('popbody').innerHTML=
    `<div style='display:flex;justify-content:space-between;align-items:start'><div><h3 style='margin:0'>${escJ(n.name)}</h3>
-    <p class=mut style='margin:4px 0'>${escJ(n.company)} ${escJ(n.title)}</p>
+    <p class=mut style='margin:4px 0'>${escJ(n.company)} ${escJ(n.title)}${n.grade?' · '+escJ(n.grade)+' 級':''}</p>
     <p style='margin:4px 0'>${escJ(n.mobile||n.phone)} ${escJ(n.email)}</p></div>
     <button class=gray onclick='document.getElementById("pop").style.display="none"'>✕</button></div>
     <div style='display:flex;gap:12px;flex-wrap:wrap'>${ph}</div>
@@ -579,10 +627,12 @@ class H(BaseHTTPRequestHandler):
 
     def list_page(self, c, user, q):
         rows = [contact_dict(r) for r in c.execute("SELECT * FROM contacts WHERE owner_id=? AND deleted_at IS NULL ORDER BY company,name", (user["id"],))]
-        kw = q.get("q", "").strip().lower(); cat = q.get("category", ""); ind = q.get("industry", "")
+        kw = q.get("q", "").strip().lower(); cat = q.get("category", ""); ind = q.get("industry", ""); grd = q.get("grade", "")
         def hit(d):
             if cat and d["category"] != cat: return False
             if ind and d["industry"] != ind: return False
+            if grd == "none" and d.get("grade", ""): return False
+            if grd and grd != "none" and d.get("grade", "") != grd: return False
             if not kw: return True
             blob = " ".join(str(d.get(f, "")) for f in FIELDS) + " " + " ".join(d["labels"])
             return kw in blob.lower()
@@ -594,12 +644,13 @@ class H(BaseHTTPRequestHandler):
         <input name=q placeholder="搜尋姓名/公司/標籤…" value="{esc(q.get('q',''))}">
         <select name=category><option value="">全部分類</option>{''.join(f'<option {"selected" if cat==x else ""}>{x}</option>' for x in cats)}</select>
         <select name=industry><option value="">全部產業</option>{''.join(f'<option {"selected" if ind==x else ""}>{x}</option>' for x in inds)}</select>
+        <select name=grade><option value="">全部分級</option>{''.join(f'<option {"selected" if grd==x else ""} value={x}>{x} 級</option>' for x in GRADES)}<option {"selected" if grd=="none" else ""} value=none>未分級</option></select>
         </div><button>搜尋</button> <span class=mut>共 {len(rows)} 筆</span></form></div>"""
         for comp, ds in groups.items():
             body += f"<div class=card><h3>{esc(comp)} <span class=mut>{len(ds)}</span></h3><table>"
             for d in ds:
                 thumb = f"<img src='/photo/{user['id']}/{d['id']}/front' style='width:64px;border-radius:6px'>" if has_photo(user["id"], d["id"], "front") else ""
-                body += f"<tr><td style='width:72px'>{thumb}</td><td><a href='/c/{d['id']}'><b>{esc(d['name'])}</b></a> {esc(d['name_alt'])}<br><span class=mut>{esc(d['title'])} {esc(d['department'])}</span><br>{''.join(f'<span class=tag>{esc(t)}</span>' for t in d['labels'])}</td><td>{esc(d['mobile'] or d['phone'])}<br><span class=mut>{esc(d['email'])}</span></td></tr>"
+                body += f"<tr><td style='width:72px'>{thumb}</td><td><a href='/c/{d['id']}'><b>{esc(d['name'])}</b></a> {grade_badge(d.get('grade',''))} {esc(d['name_alt'])}<br><span class=mut>{esc(d['title'])} {esc(d['department'])}</span><br>{''.join(f'<span class=tag>{esc(t)}</span>' for t in d['labels'])}</td><td>{esc(d['mobile'] or d['phone'])}<br><span class=mut>{esc(d['email'])}</span></td></tr>"
             body += "</table></div>"
         if user["role"] != "viewer":
             body += """<div class=card><a class=btn href=/new>＋ 新增聯絡人</a>
@@ -637,7 +688,7 @@ class H(BaseHTTPRequestHandler):
             if o: link_html += f"<li><a href='/c/{other}'>{esc(o['name'])}</a>（{esc(L['type'])}）{esc(L['note'])}</li>"
         edit = f"<a class=btn href='/edit/{cid}'>✎ 編輯</a>" if user["role"] != "viewer" and owner == user["id"] else ""
         body = f"""<div class=card><h2 style='display:inline'>{esc(d['name'])}</h2> {edit}
-        <p>{esc(d['company'])} {esc(d['title'])}</p>{''.join(f'<span class=tag>{esc(t)}</span>' for t in d['labels'])}
+        <p>{esc(d['company'])} {esc(d['title'])} {grade_badge(d.get('grade',''))}</p>{''.join(f'<span class=tag>{esc(t)}</span>' for t in d['labels'])}
         <table>{rows}</table>{('<h3>關聯</h3><ul>'+link_html+'</ul>') if link_html else ''}</div>
         <div class=card>{photos or '<p class=mut>無照片</p>'}</div>
         <div id=zoom onclick='this.style.display="none"'><img id=zimg></div>
@@ -652,6 +703,38 @@ class H(BaseHTTPRequestHandler):
         z.addEventListener('pointerup',()=>drag=null);
         z.addEventListener('touchmove',e=>{{if(e.touches.length==2){{e.preventDefault();let d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);if(pinch)s=Math.min(5,Math.max(.2,s*d/pinch));pinch=d;ap()}}}},{{passive:false}});
         z.addEventListener('touchend',()=>pinch=0);</script>"""
+        # 互動時間軸
+        irows = c.execute("SELECT * FROM interactions WHERE owner_id=? AND contact_id=? AND deleted_at IS NULL ORDER BY date DESC,id DESC", (owner, cid)).fetchall()
+        tl = "<div class=card><h3>互動紀錄</h3>"
+        if user["role"] != "viewer" and owner == user["id"]:
+            tl += f"""<form method=post action=/interaction/save>
+            <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=contact_id value="{esc(cid)}">
+            <div class=row><select name=type>{''.join(f'<option>{t}</option>' for t in ITYPES)}</select>
+            <input type=date name=date value="{now().strftime('%Y-%m-%d')}" required></div>
+            <input name=content placeholder="一句話紀錄（必填）" required>
+            <div class=row><input name=next_step placeholder="下一步（選填）"><input type=date name=next_date></div>
+            <button>新增互動</button></form>"""
+        if not irows: tl += "<p class=mut>尚無互動紀錄。</p>"
+        for it in irows:
+            tl += f"<div style='border-left:3px solid #15803d;padding:6px 10px;margin:8px 0'><b>{esc(it['date'])}</b> <span class=tag>{esc(it['type'])}</span> {esc(it['content'])}"
+            if it["next_step"] or it["next_date"]:
+                tl += f"<br><span class=mut>下一步：{esc(it['next_step'])} {esc(it['next_date'])}</span>"
+            if user["role"] != "viewer" and owner == user["id"]:
+                tl += f"""<details><summary class=mut>編輯／刪除</summary>
+                <form method=post action=/interaction/save>
+                <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=contact_id value="{esc(cid)}">
+                <input type=hidden name=id value="{it['id']}">
+                <div class=row><select name=type>{''.join(f'<option {"selected" if it["type"]==t else ""}>{t}</option>' for t in ITYPES)}</select>
+                <input type=date name=date value="{esc(it['date'])}" required></div>
+                <input name=content value="{esc(it['content'])}" required>
+                <div class=row><input name=next_step value="{esc(it['next_step'])}" placeholder="下一步">
+                <input type=date name=next_date value="{esc(it['next_date'])}"></div>
+                <button class=gray>儲存修改</button></form>
+                <form method=post action=/interaction/delete onsubmit="return confirm('刪除這筆互動？')">
+                <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=id value="{it['id']}">
+                <input type=hidden name=contact_id value="{esc(cid)}"><button class=red>刪除互動</button></form></details>"""
+            tl += "</div>"
+        body += tl + "</div>"
         self.send_html(page(d["name"], body, user))
 
     def edit_page(self, c, user, cid):
@@ -665,6 +748,9 @@ class H(BaseHTTPRequestHandler):
         for f in FIELDS:
             if f in ("notes", "tracking_note"):
                 inputs += f"<label>{LABELS[f]}</label><textarea name={f} rows=3>{esc(d.get(f,''))}</textarea>"
+            elif f == "grade":
+                inputs += f"<label>{LABELS[f]}</label><select name=grade><option value=''>未分級</option>" + "".join(
+                    f"<option value={g} {'selected' if d.get('grade')==g else ''}>{g} 級</option>" for g in GRADES) + "</select>"
             elif f in ("birthday", "last_contact", "next_contact"):
                 inputs += f"<label>{LABELS[f]}</label><input type=date name={f} value='{esc(d.get(f,''))}'>"
             else:
@@ -764,7 +850,7 @@ class H(BaseHTTPRequestHandler):
             edges.append(e)
         nodes = [{"id": d["id"], "name": d["name"], "company": d["company"], "title": d.get("title", ""),
                   "phone": d.get("phone", ""), "mobile": d.get("mobile", ""), "email": d.get("email", ""),
-                  "category": d.get("category", ""), "next": d.get("next_contact", ""),
+                  "category": d.get("category", ""), "grade": d.get("grade", ""), "next": d.get("next_contact", ""),
                   "owner": d.get("owner_id", owner),
                   "front": has_photo(d.get("owner_id", owner), d["id"], "front"),
                   "back": has_photo(d.get("owner_id", owner), d["id"], "back")} for d in rows]
@@ -783,29 +869,59 @@ class H(BaseHTTPRequestHandler):
                    .replace("__ALL_BTN__", '<a class=btn href="/map?all=1">全池合併地圖</a>' if user["role"] == "admin" else ""))
         self.send_html(page("人脈地圖", body, user))
 
+    def stale_items(self, c, user, today=None):
+        today = today or now().date(); th = crm_thresholds(c); out = []
+        for r in c.execute("SELECT * FROM contacts WHERE owner_id=? AND deleted_at IS NULL", (user["id"],)):
+            d = contact_dict(r)
+            base = parse_date(d.get("last_contact")) or parse_date(d.get("created"))
+            if not base: continue
+            days = (today - base).days; lim = th.get(d.get("grade", ""), th[""])
+            if days >= lim: out.append((d, days, lim))
+        return sorted(out, key=lambda x: -x[1])
+
     def due_items(self, c, user):
         today = now().date(); out = []
         for r in c.execute("SELECT * FROM contacts WHERE owner_id=? AND deleted_at IS NULL", (user["id"],)):
             d = contact_dict(r)
-            if d["next_contact"]:
+            nd = parse_date(d.get("next_contact"))
+            if nd and nd <= today:
+                out.append((d, "追蹤到期" if nd == today else f"逾期 {(today-nd).days} 天"))
+            if d.get("birthday") and len(d["birthday"]) >= 10:
                 try:
-                    nd = datetime.strptime(d["next_contact"][:10], "%Y-%m-%d").date()
-                    if nd <= today: out.append((d, "追蹤到期" if nd == today else f"逾期 {(today-nd).days} 天"))
+                    bd = datetime.strptime(f"{today.year}-{d['birthday'][5:10]}", "%Y-%m-%d").date()
+                    if bd < today: bd = datetime.strptime(f"{today.year+1}-{d['birthday'][5:10]}", "%Y-%m-%d").date()
+                    dd = (bd - today).days
+                    if dd == 0: out.append((d, "今日生日"))
+                    elif dd <= 7: out.append((d, f"生日 {dd} 天後（{bd.strftime('%m-%d')}）"))
                 except Exception: pass
-            if d["birthday"] and d["birthday"][5:10] == today.strftime("%m-%d"):
-                out.append((d, "今日生日"))
-            if d["last_contact"]:
-                try:
-                    ld = datetime.strptime(d["last_contact"][:10], "%Y-%m-%d").date()
-                    if (today - ld).days >= 90: out.append((d, f"久未聯絡 {(today-ld).days} 天"))
-                except Exception: pass
+        for d, days, lim in self.stale_items(c, user, today):
+            out.append((d, f"{(d.get('grade') or '未分級')}級久未聯絡 {days} 天（門檻 {lim}）"))
         return out
 
     def crm_page(self, c, user):
-        items = self.due_items(c, user)
-        body = "<div class=card><h2>CRM 追蹤</h2>"
+        items = self.due_items(c, user); stale = self.stale_items(c, user); th = crm_thresholds(c)
+        rows = [contact_dict(r) for r in c.execute("SELECT * FROM contacts WHERE owner_id=? AND deleted_at IS NULL", (user["id"],))]
+        gc = {g: sum(1 for d in rows if d.get("grade") == g) for g in GRADES}
+        body = f"<div class=card><h2>CRM 追蹤</h2><p class=mut>分級：A {gc['A']} · B {gc['B']} · C {gc['C']} · 未分級 {len(rows)-sum(gc.values())}；久未聯絡門檻 A {th['A']}／B {th['B']}／C {th['C']}／未分級 {th['']} 天</p>"
         if not items: body += "<p>目前無到期事項。</p>"
-        body += "<table>" + "".join(f"<tr><td><a href='/c/{d['id']}'>{esc(d['name'])}</a><br><span class=mut>{esc(d['company'])}</span></td><td>{esc(why)}</td><td>{esc(d['tracking_status'])} {esc(d['next_contact'])}</td></tr>" for d, why in items) + "</table>"
+        body += "<table>" + "".join(f"<tr><td><a href='/c/{d['id']}'><b>{esc(d['name'])}</b></a> {grade_badge(d.get('grade',''))}<br><span class=mut>{esc(d['company'])}</span></td><td>{esc(why)}</td><td>{esc(d['tracking_status'])} {esc(d['next_contact'])}</td></tr>" for d, why in items) + "</table></div>"
+        body += "<div class=card><h3>久未聯絡警示</h3>"
+        body += ("<table>" + "".join(f"<tr><td><a href='/c/{d['id']}'><b>{esc(d['name'])}</b></a> {grade_badge(d.get('grade',''))}<br><span class=mut>{esc(d['company'])}</span></td><td>{days} 天未聯絡（門檻 {lim}）</td><td class=mut>最後聯絡 {esc(d.get('last_contact') or (d.get('created') or '')[:10])}</td></tr>" for d, days, lim in stale) + "</table>") if stale else "<p>無警示。</p>"
+        body += "</div>"
+        # 公司層級彙總
+        comps = {}
+        for d in rows: comps.setdefault(d["company"] or "（無公司）", []).append(d)
+        body += "<div class=card><h3>公司彙總</h3><table><tr><th>公司</th><th>聯絡人</th><th>A 級</th><th>整體最後接觸</th><th>窗口</th></tr>"
+        for comp, ds in sorted(comps.items(), key=lambda kv: -len(kv[1])):
+            last = max([d.get("last_contact") or (d.get("created") or "")[:10] for d in ds] or [""])
+            wins = "、".join(f"<a href='/c/{d['id']}'>{esc(d['name'])}</a>{('('+d['grade']+')') if d.get('grade') else ''}" for d in ds)
+            body += f"<tr><td><b>{esc(comp)}</b></td><td>{len(ds)}</td><td>{sum(1 for d in ds if d.get('grade')=='A')}</td><td>{esc(last)}</td><td>{wins}</td></tr>"
+        body += "</table></div>"
+        recent = c.execute("""SELECT i.*,ct.name,ct.company FROM interactions i JOIN contacts ct
+            ON ct.owner_id=i.owner_id AND ct.id=i.contact_id
+            WHERE i.owner_id=? AND i.deleted_at IS NULL ORDER BY i.date DESC,i.id DESC LIMIT 20""", (user["id"],)).fetchall()
+        body += "<div class=card><h3>最近互動</h3>"
+        body += ("<table>" + "".join(f"<tr><td>{esc(r['date'])}</td><td><a href='/c/{r['contact_id']}'><b>{esc(r['name'])}</b></a><br><span class=mut>{esc(r['company'])}</span></td><td><span class=tag>{esc(r['type'])}</span>{esc(r['content'])}" + (f"<br><span class=mut>下一步：{esc(r['next_step'])} {esc(r['next_date'])}</span>" if r["next_step"] or r["next_date"] else "") + "</td></tr>" for r in recent) + "</table>") if recent else "<p class=mut>尚無互動。</p>"
         code = c.execute("SELECT code FROM bind_codes WHERE user_id=? AND expires>?", (user["id"], time.time())).fetchone()
         body += f"""<h3>通知</h3><p class=mut>Email：{esc(user['email'])}（每日彙整）· Telegram：{'已綁定' if user['telegram_chat_id'] else '未綁定'}</p>
         <form method=post action=/crm/bind-code><input type=hidden name=csrf value="{esc(user['_csrf'])}"><button class=gray>產生 Telegram 綁定碼</button></form>
@@ -830,6 +946,14 @@ class H(BaseHTTPRequestHandler):
         <input name=email type=email placeholder=Email required>
         <select name=role>{''.join(f'<option value={k}>{v}</option>' for k,v in ROLES.items())}</select></div>
         <button>建立帳號</button></form><p class=mut>建立後對方以該 Email 收 One-time PIN 登入。</p></div>"""
+        th = crm_thresholds(c)
+        body += f"""<div class=card><h2>CRM 久未聯絡門檻（天）</h2>
+        <form method=post action=/admin/crm-settings><input type=hidden name=csrf value="{esc(user['_csrf'])}">
+        <div class=row><label>A 級<input type=number name=days_A min=1 value="{th['A']}"></label>
+        <label>B 級<input type=number name=days_B min=1 value="{th['B']}"></label>
+        <label>C 級<input type=number name=days_C min=1 value="{th['C']}"></label>
+        <label>未分級<input type=number name=days_default min=1 value="{th['']}"></label></div>
+        <button>儲存門檻</button></form></div>"""
         # merged view + dup detection
         rows = [contact_dict(r) for r in c.execute("SELECT c.*,u.email owner_email FROM contacts c JOIN users u ON u.id=c.owner_id WHERE c.deleted_at IS NULL ORDER BY c.company,c.name")]
         audit(c, user["email"], "cross_pool_view", "", f"{len(rows)}"); c.commit()
@@ -959,6 +1083,8 @@ class H(BaseHTTPRequestHandler):
                 p = photo_path(user["id"], f["id"], side)
                 if os.path.exists(p): os.remove(p)
             audit(c, user["email"], "purge", f["id"]); c.commit(); return self.redirect("/trash")
+        if path in ("/interaction/save", "/interaction/delete"):
+            return self.interaction_post(c, user, path, f)
         if path == "/crm/bind-code":
             code = f"{secrets.randbelow(900000)+100000}"
             c.execute("DELETE FROM bind_codes WHERE user_id=?", (user["id"],))
@@ -978,7 +1104,42 @@ class H(BaseHTTPRequestHandler):
             return self.admin_post(c, user, path, f)
         return self.send_html("404", 404)
 
+    def interaction_post(self, c, user, path, f):
+        cid = str(f.get("contact_id", ""))
+        ct = c.execute("SELECT * FROM contacts WHERE owner_id=? AND id=? AND deleted_at IS NULL", (user["id"], cid)).fetchone()
+        if not ct: return self.send_html(page("404", "<div class=card>找不到聯絡人</div>", user), 404)
+        if path == "/interaction/delete":
+            c.execute("UPDATE interactions SET deleted_at=?,updated=? WHERE id=? AND owner_id=? AND contact_id=?",
+                      (ts(), ts(), int(f.get("id", 0)), user["id"], cid))
+            sync_contact_crm(c, user["id"], cid)
+            audit(c, user["email"], "interaction_delete", cid, str(f.get("id", ""))); c.commit()
+            return self.redirect(f"/c/{cid}")
+        itype = f.get("type", "其他"); date = str(f.get("date", "")).strip()
+        content = str(f.get("content", "")).strip(); nxt_step = str(f.get("next_step", "")).strip()
+        nxt_date = str(f.get("next_date", "")).strip()
+        if itype not in ITYPES or not parse_date(date) or not content:
+            return self.send_html(page("錯誤", "<div class=card>互動類型、日期、內容必填且格式正確</div>", user), 400)
+        if nxt_date and not parse_date(nxt_date):
+            return self.send_html(page("錯誤", "<div class=card>下一步日期格式錯誤</div>", user), 400)
+        if f.get("id"):
+            cur = c.execute("UPDATE interactions SET type=?,date=?,content=?,next_step=?,next_date=?,updated=? WHERE id=? AND owner_id=? AND contact_id=? AND deleted_at IS NULL",
+                            (itype, date, content, nxt_step, nxt_date, ts(), int(f["id"]), user["id"], cid))
+            if not cur.rowcount: return self.send_html("404", 404)
+            sync_contact_crm(c, user["id"], cid, prefer_next=nxt_date or None, next_step=nxt_step)
+            audit(c, user["email"], "interaction_update", cid, str(f["id"]))
+        else:
+            iid = add_interaction(c, user["id"], cid, itype, date, content, nxt_step, nxt_date)
+            audit(c, user["email"], "interaction_add", cid, str(iid))
+        c.commit(); return self.redirect(f"/c/{cid}")
+
     def admin_post(self, c, user, path, f):
+        if path == "/admin/crm-settings":
+            for g in ("A", "B", "C", "default"):
+                try: v = max(1, min(3650, int(f.get(f"days_{g}", 0))))
+                except Exception: continue
+                c.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (f"crm_days_{g}", str(v)))
+            audit(c, user["email"], "crm_settings", "", str({g: f.get(f"days_{g}") for g in ("A","B","C","default")})); c.commit()
+            return self.redirect("/admin")
         if path == "/admin/user-add":
             em = f["email"].strip().lower()
             if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", em): return self.send_html(page("錯誤", "<div class=card>Email 格式錯誤</div>", user), 400)
@@ -1075,6 +1236,7 @@ class H(BaseHTTPRequestHandler):
         # /save
         cid = fields.get("id") or secrets.token_hex(4)
         vals = {f: fields.get(f, "").strip() for f in FIELDS}
+        if vals.get("grade") not in GRADES: vals["grade"] = ""
         if not vals["name"]: return self.send_html(page("錯誤", "<div class=card>姓名必填</div>", user), 400)
         labels = [x.strip() for x in re.split(r"[,，、;；]", fields.get("labels", "")) if x.strip()][:30]
         exists = c.execute("SELECT 1 FROM contacts WHERE owner_id=? AND id=?", (user["id"], cid)).fetchone()
@@ -1087,6 +1249,8 @@ class H(BaseHTTPRequestHandler):
             c.execute(f"INSERT INTO contacts({','.join(cols)}) VALUES({','.join('?'*len(cols))})",
                       [cid, user["id"]] + [vals[f] for f in FIELDS] + [json.dumps(labels, ensure_ascii=False), "manual", ts(), ts()])
             audit(c, user["email"], "create", cid)
+            add_interaction(c, user["id"], cid, "認識", now().strftime("%Y-%m-%d"),
+                            f"認識於 {vals['met_at']}" if vals.get("met_at") else "名片建檔")
         for key, side in (("photo_front", "front"), ("photo_back", "back")):
             data = files.get(key)
             if data:
@@ -1111,9 +1275,18 @@ class H(BaseHTTPRequestHandler):
         vals = {}
         for fld in FIELDS:
             vals[fld] = str(d.get(fld, d.get([k for k, v in mapping.items() if v == fld][0], "") if fld in mapping.values() else "") or "")
+        existed = c.execute("SELECT * FROM contacts WHERE owner_id=? AND id=?", (u["id"], cid)).fetchone()
+        if existed:
+            for keep in ("grade", "birthday", "last_contact", "tracking_status", "tracking_note", "next_contact"):
+                if not vals.get(keep): vals[keep] = existed[keep] or ""
+        if vals.get("grade") not in GRADES: vals["grade"] = vals.get("grade") if vals.get("grade") in GRADES else (existed["grade"] if existed else "")
         cols = ["id", "owner_id"] + FIELDS + ["labels", "source", "created", "updated"]
         c.execute(f"INSERT OR REPLACE INTO contacts({','.join(cols)}) VALUES({','.join('?'*len(cols))})",
-                  [cid, u["id"]] + [vals[x] for x in FIELDS] + [json.dumps(d.get("labels", []), ensure_ascii=False), "scanner-ingest", ts(), ts()])
+                  [cid, u["id"]] + [vals[x] for x in FIELDS] + [json.dumps(d.get("labels", []), ensure_ascii=False), "scanner-ingest",
+                   existed["created"] if existed else ts(), ts()])
+        if not c.execute("SELECT 1 FROM interactions WHERE owner_id=? AND contact_id=?", (u["id"], cid)).fetchone():
+            add_interaction(c, u["id"], cid, "認識", now().strftime("%Y-%m-%d"),
+                            f"認識於 {vals['met_at']}" if vals.get("met_at") else "名片建檔")
         import base64
         for key, side in (("image_base64", "front"), ("image_back_base64", "back")):
             if d.get(key):
