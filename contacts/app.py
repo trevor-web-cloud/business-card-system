@@ -51,6 +51,7 @@ def init_db():
     CREATE TABLE IF NOT EXISTS bind_codes(code TEXT PRIMARY KEY, user_id INTEGER, expires REAL);
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS interactions(id INTEGER PRIMARY KEY, owner_id INTEGER, contact_id TEXT, type TEXT, date TEXT, content TEXT, next_step TEXT DEFAULT '', next_date TEXT DEFAULT '', created TEXT, updated TEXT, deleted_at TEXT);
+    CREATE TABLE IF NOT EXISTS product_tag_defs(id INTEGER PRIMARY KEY, owner_id INTEGER, name TEXT, created TEXT, UNIQUE(owner_id,name));
     """)
     qcols = [r[1] for r in c.execute("PRAGMA table_info(notify_queue)")]
     if "attempts" not in qcols: c.execute("ALTER TABLE notify_queue ADD COLUMN attempts INTEGER DEFAULT 0")
@@ -107,6 +108,30 @@ def product_tags(c, owner):
     for r in c.execute("SELECT products FROM contacts WHERE owner_id=? AND deleted_at IS NULL", (owner,)):
         for t in parse_list(r["products"]): tags[t] = tags.get(t, 0) + 1
     return tags
+
+def ensure_product_tag_defs(c, owner):
+    # 每使用者自己的標籤清單；首次存取種入預設五個＋既有聯絡人已用標籤（遷移不破壞）。
+    # settings 標記避免使用者刪光後重啟又被種回。
+    key = f"product_tags_seeded_{owner}"
+    if c.execute("SELECT 1 FROM settings WHERE k=?", (key,)).fetchone(): return
+    names = list(PRODUCT_PRESETS)
+    for r in c.execute("SELECT products FROM contacts WHERE owner_id=?", (owner,)):
+        for t in parse_list(r["products"]):
+            if t not in names: names.append(t)
+    for t in names:
+        c.execute("INSERT OR IGNORE INTO product_tag_defs(owner_id,name,created) VALUES(?,?,?)", (owner, t, ts()))
+    c.execute("INSERT OR IGNORE INTO settings(k,v) VALUES(?,?)", (key, ts()))
+    c.commit()
+
+def product_tag_names(c, owner):
+    ensure_product_tag_defs(c, owner)
+    return [r["name"] for r in c.execute(
+        "SELECT name FROM product_tag_defs WHERE owner_id=? ORDER BY id", (owner,))]
+
+def register_product_tags(c, owner, names):
+    ensure_product_tag_defs(c, owner)
+    for t in clean_products(names):
+        c.execute("INSERT OR IGNORE INTO product_tag_defs(owner_id,name,created) VALUES(?,?,?)", (owner, t, ts()))
 
 def product_badges(products):
     return "".join(f"<a class=tag style='background:#e0e7ff;text-decoration:none;color:#3730a3' href='/products?tag={urllib.parse.quote(t)}'>{esc(t)}</a>" for t in products)
@@ -171,10 +196,11 @@ def thumb_path(owner, cid, side):
         return src
 
 CSS = """*{box-sizing:border-box}body{font-family:-apple-system,'PingFang TC','Microsoft JhengHei',sans-serif;margin:0;background:#f4f6f8;color:#1c2733;font-size:16px}
-header{background:#14532d;color:#fff;padding:10px 14px;display:flex;gap:14px;align-items:center;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;scrollbar-width:thin}
+header{background:#14532d;color:#fff;padding:10px 16px;display:flex;gap:8px 16px;align-items:center;flex-wrap:wrap}
 header a{color:#fff;text-decoration:none;white-space:nowrap;padding:4px 2px}
 header a.active{font-weight:bold;border-bottom:3px solid #fbbf24}
-header .who{margin-left:auto;color:#d1fae5;font-size:13px;white-space:nowrap}main{max-width:980px;margin:0 auto;padding:14px}
+header .who{margin-left:auto;color:#d1fae5;font-size:13px;overflow-wrap:anywhere}main{max-width:1180px;margin:0 auto;padding:16px}
+.card{overflow-x:auto}
 .card{background:#fff;border-radius:10px;padding:14px;margin:10px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}
 input,select,textarea{width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:8px;margin:4px 0 10px;font-size:16px}
 button,.btn{background:#15803d;color:#fff;border:0;padding:9px 16px;border-radius:8px;cursor:pointer;text-decoration:none;display:inline-block;font-size:15px}
@@ -185,7 +211,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:7px;border-bottom:1px so
 img.cardimg{max-width:100%;border-radius:8px;cursor:zoom-in}
 #zoom{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;overflow:hidden;z-index:9}
 #zoom img{position:absolute;transform-origin:0 0;max-width:none}
-@media(max-width:640px){body{font-size:15px}td,th{padding:5px}}"""
+@media(max-width:640px){body{font-size:15px}td,th{padding:5px}header{gap:4px 10px;padding:8px 10px}header .who{margin-left:0;width:100%}main{padding:10px}}"""
 
 NAV_ITEMS = [("/today", "今日待辦"), ("/", "聯絡人"), ("/products", "產品"),
              ("/scan", "掃描名片"), ("/map", "地圖"), ("/crm", "CRM"),
@@ -228,7 +254,7 @@ main{max-width:none;margin:0;padding:0}body{overflow-x:hidden}
 .mappanel select{width:auto;margin:0;padding:6px}
 #chips{max-height:24dvh;overflow:auto}
 .mapstats{position:absolute;left:8px;bottom:8px;z-index:5;background:rgba(255,255,255,.9);border:1px solid #e5e7eb;border-radius:8px;padding:4px 9px;max-width:calc(100vw - 16px)}
-.mapbelow{max-width:980px;margin:0 auto;padding:14px}
+.mapbelow{max-width:1180px;margin:0 auto;padding:14px}
 @media(max-width:640px){#chips{max-height:13dvh}.mappanel{padding:5px 6px;gap:4px}button,.btn{padding:6px 9px;font-size:13px}.mapbar{top:6px;left:6px;right:6px}}
 </style>
 <div class=mapwrap id=mapwrap>
@@ -336,7 +362,7 @@ function layoutGraph(ns,es){
   collide(ns,null,90);
   // 等比塞框（留白60、放大上限3）
   let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
-  ns.forEach(n=>{minx=Math.min(minx,n.x-n.r);maxx=Math.max(maxx,n.x+n.r);miny=Math.min(miny,n.y-n.r);maxy=Math.max(maxy,n.y+n.r+16)});
+  ns.forEach(n=>{minx=Math.min(minx,n.x-n.r);maxx=Math.max(maxx,n.x+n.r);miny=Math.min(miny,n.y-n.r);maxy=Math.max(maxy,n.y+n.r+32)});
   const mg=Math.min(60,Math.max(24,Math.min(VW,VH)*0.07));
   const s=Math.min(3,(VW-2*mg)/Math.max(maxx-minx,1),(VH-TOPRES-2*mg)/Math.max(maxy-miny,1));
   // 橫向展開：高度限制塞框時把 x 拉開用滿滿版寬度（只拉位置、不變形節點），避免擠中央
@@ -346,13 +372,13 @@ function layoutGraph(ns,es){
   ns.forEach(n=>{n.x=VW/2+(n.x-ccx)*s*sx;n.y=n.y*s+oy0});
   const clampAll=()=>ns.forEach(n=>{const mx=Math.max(n.r+20,effR(n)+4);
       n.x=Math.max(mx,Math.min(VW-mx,n.x));
-      n.y=Math.max(TOPRES+n.r+8,Math.min(VH-n.r-(MOBILE?56:28),n.y))});
+      n.y=Math.max(TOPRES+n.r+8,Math.min(VH-n.r-(MOBILE?76:44),n.y))});
   for(let k=0;k<8;k++){collide(ns,null,30);clampAll()}
   collide(ns,null,60);clampAll();collide(ns,null,30);clampAll();
   return ns;
 }
 // 碰撞避讓：節點＋標籤不重疊；不同群組再加 crossGap 間隙（bounding box 零重疊）
-function effR(n){return Math.max(n.r+18,Math.min(String(n.name||'').length,9)*7.5)}
+function effR(n){return Math.max(n.r+18,Math.min(String(n.name||'').length,9)*7.5,Math.min(String(n.company||'').length,8)*5)}
 function collide(ns,pinned,rounds){
   for(let k=0;k<rounds;k++){let moved=0;
     for(let i=0;i<ns.length;i++)for(let j=i+1;j<ns.length;j++){const a=ns[i],b=ns[j];
@@ -419,21 +445,65 @@ function draw(){
     const dim=selected&&!neigh.has(n.id);
     let inner='';
     if(n.me){inner=`<circle cx='${n.x}' cy='${n.y}' r='18' fill='#d97706' stroke='#fff' stroke-width='2'/><text x='${n.x}' y='${n.y+5}' text-anchor='middle' font-size='15' fill='#fff' font-weight='bold'>我</text>`}
-    else if(n.external){inner=`<circle cx='${n.x}' cy='${n.y}' r='12' fill='#fffdf8' stroke='#7c3aed' stroke-dasharray='4 3' stroke-width='2'/><text x='${n.x}' y='${n.y+4}' text-anchor='middle' font-size='11' fill='#7c3aed' font-weight='bold'>${escJ((n.name||'?').slice(0,1))}</text>`}
-    else if(n.front){inner=`<defs><clipPath id='cp-${escJ(n.id)}'><circle cx='${n.x}' cy='${n.y}' r='${n.r}'/></clipPath></defs><image href='/thumb/${n.owner}/${escJ(n.id)}/front' x='${n.x-n.r*1.5}' y='${n.y-n.r}' width='${n.r*3}' height='${n.r*2}' preserveAspectRatio='xMidYMid slice' clip-path='url(#cp-${escJ(n.id)})'/><circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='none' stroke='${ringColor(n)}' stroke-width='${selected===n.id?3.5:2.5}'/>`}
-    else{inner=`<circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='${ringColor(n)}' stroke='${selected===n.id?'#111':'#fff'}' stroke-width='${selected===n.id?3.5:1.5}'/><text x='${n.x}' y='${n.y+4}' text-anchor='middle' font-size='${MOBILE?16:11}' fill='#fff' font-weight='bold'>${escJ((n.name||'?').slice(0,1))}</text>`}
-    const label=(showLabels&&(nodes.length<=60||selected===n.id||neigh.has(n.id)||(n.deg||0)>=4))
+    else if(n.external){inner=`<circle cx='${n.x}' cy='${n.y}' r='12' fill='#fffdf8' stroke='#7c3aed' stroke-dasharray='4 3' stroke-width='2'/>`}
+    else{inner=`<circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='${ringColor(n)}' stroke='${selected===n.id?'#111':'#fff'}' stroke-width='${selected===n.id?3.5:1.5}'/>`}
+    const labOn=showLabels&&(nodes.length<=60||selected===n.id||neigh.has(n.id)||(n.deg||0)>=4);
+    const label=labOn
       ?`<text x='${n.x}' y='${n.y+n.r+15}' text-anchor='middle' font-size='${MOBILE?18:11}' fill='#1c2733' style='paint-order:stroke;stroke:#fffdf8;stroke-width:3'>${escJ(String(n.name||'').slice(0,9)+(n.grade?' ['+n.grade+']':''))}</text>`:'';
     s+=`<g data-id='${escJ(n.id)}' opacity='${dim?0.25:1}' style='cursor:grab'>${inner}${label}<title>${escJ(n.company||'')}</title></g>`});
+  // 群組標籤：每公司一枚 pill（公司名稱＋人數），置於簇上方，避開節點圓與姓名標籤
+  if(showLabels){
+    const groups={};
+    nodes.forEach(n=>{if(!n.me&&!n.external&&n.company){(groups[n.company]=groups[n.company]||[]).push(n)}});
+    const placed=[];
+    const fs=MOBILE?12:12, lh=fs+10;
+    Object.keys(groups).sort().forEach(co=>{
+      const ms=groups[co];
+      const cx=ms.reduce((a,n)=>a+n.x,0)/ms.length;
+      const top=Math.min(...ms.map(n=>n.y-n.r));
+      const text=String(co).slice(0,14)+(ms.length>1?' · '+ms.length+'人':'');
+      const w=Math.max(56,text.length*(fs*0.95)+18);
+      let lx=Math.max(w/2+4,Math.min(VW-w/2-4,cx)), ly=Math.max(TOPRES+lh/2+4,top-lh/2-10);
+      const hit=(x,y)=>{
+        for(const n of nodes){ // 節點圓＋姓名標籤區
+          if(Math.abs(x-n.x)<w/2+effR(n)*0.7 && y+lh/2>n.y-n.r-4 && y-lh/2<n.y+n.r+20)return true}
+        for(const q of placed){if(Math.abs(x-q.x)<(w+q.w)/2+6&&Math.abs(y-q.y)<lh+6)return true}
+        return false};
+      // 由簇上方往外搜尋不重疊位置；找不到時全畫布格點搜尋離簇最近的空位
+      if(hit(lx,ly)){
+        let found=false;
+        outer:for(let step=1;step<=14;step++){
+          for(const [dx,dy] of [[0,-step*lh],[step*46,-step*lh*0.6],[-step*46,-step*lh*0.6],[step*70,0],[-step*70,0],[0,step*lh]]){
+            const x=Math.max(w/2+4,Math.min(VW-w/2-4,cx+dx)), y=Math.max(TOPRES+lh/2+4,Math.min(VH-lh/2-4,top-lh/2-10+dy));
+            if(!hit(x,y)){lx=x;ly=y;found=true;break outer}
+          }
+        }
+        if(!found){
+          const cands=[];
+          for(let y=TOPRES+lh/2+4;y<=VH-lh/2-4;y+=lh*0.8)
+            for(let x=w/2+4;x<=VW-w/2-4;x+=36)
+              cands.push([Math.hypot(x-cx,y-(top-lh/2-10)),x,y]);
+          cands.sort((a,b)=>a[0]-b[0]);
+          for(const [,x,y] of cands){if(!hit(x,y)){lx=x;ly=y;break}}
+        }
+      }
+      placed.push({x:lx,y:ly,w});
+      s+=`<g class=grouplabel data-company='${escJ(co)}' pointer-events='none'><rect x='${lx-w/2}' y='${ly-lh/2}' width='${w}' height='${lh}' rx='${lh/2}' fill='#14532d' opacity='0.92'/><text x='${lx}' y='${ly+fs*0.36}' text-anchor='middle' font-size='${fs}' font-weight='bold' fill='#fff'>${escJ(text)}</text></g>`;
+    });
+  }
   svg.innerHTML=`<g transform='translate(${ox},${oy}) scale(${scale})'>${s}</g>`;
   svg.querySelectorAll('g[data-id]').forEach(g=>{g.addEventListener('pointerdown',ev=>startDrag(ev,by[g.dataset.id]))});
 }
+function showMapPhotos(btn){const n=by[btn.dataset.pid];if(!n)return;btn.style.display='none';
+  let h='';
+  if(n.front)h+=`<div style='flex:1;min-width:240px'><p class=mut>正面（點按放大）</p><img src='/photo/${n.owner}/${escJ(n.id)}/front' style='width:100%;border-radius:8px;cursor:zoom-in' onclick='this.style.transform=this.style.transform?"":"scale(1.8)";this.style.transition="transform .2s"'></div>`;
+  if(n.back)h+=`<div style='flex:1;min-width:240px'><p class=mut>背面（點按放大）</p><img src='/photo/${n.owner}/${escJ(n.id)}/back' style='width:100%;border-radius:8px;cursor:zoom-in' onclick='this.style.transform=this.style.transform?"":"scale(1.8)";this.style.transition="transform .2s"'></div>`;
+  btn.nextElementSibling.innerHTML=h}
 function showPop(n){
   if(n.me||n.external){document.getElementById('selinfo').textContent=n.me?'我（登入者）':(n.name+'（外部介紹人，未建檔）');return}
-  let ph='';
-  if(n.front)ph+=`<div style='flex:1;min-width:240px'><p class=mut>正面（點按放大）</p><img src='/photo/${n.owner}/${n.id}/front' style='width:100%;border-radius:8px;cursor:zoom-in' onclick='this.style.transform=this.style.transform?"":"scale(1.8)";this.style.transition="transform .2s"'></div>`;
-  if(n.back)ph+=`<div style='flex:1;min-width:240px'><p class=mut>背面（點按放大）</p><img src='/photo/${n.owner}/${n.id}/back' style='width:100%;border-radius:8px;cursor:zoom-in' onclick='this.style.transform=this.style.transform?"":"scale(1.8)";this.style.transition="transform .2s"'></div>`;
-  if(!ph)ph='<p class=mut>尚無名片照片</p>';
+  let ph=(n.front||n.back)
+    ?`<div><button class=gray data-pid='${escJ(n.id)}' onclick='showMapPhotos(this)'>顯示照片</button><div style='display:flex;gap:12px;flex-wrap:wrap'></div></div>`
+    :'<p class=mut>尚無名片照片</p>';
   const rel=edges.filter(e=>e.a===n.id||e.b===n.id).sort((x,y)=>y.weight-x.weight)
     .map(e=>{const o=by[e.a===n.id?e.b:e.a];return o?escJ(o.name)+'：'+escJ(e.reasons.join('；')):''}).filter(Boolean).join('<br>');
   document.getElementById('popbody').innerHTML=
@@ -722,13 +792,16 @@ class H(BaseHTTPRequestHandler):
             h = h.replace(f"api('/{a}'", f"api('/scan-api/{a}'").replace(f'api("/{a}"', f'api("/scan-api/{a}"')
         h = h.replace("fetch('/me'", "fetch('/scan-api/me'")
         nav = nav_html(user, "/scan")
-        bar = ('<style>header.cmnav{background:#14532d;color:#fff;padding:10px 14px;margin:-8px -8px 12px;'
-               'display:flex;gap:14px;align-items:center;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;'
+        bar = ('<style>body{max-width:1160px!important;padding:0 16px 24px;box-sizing:border-box}'
+               'header.cmnav{background:#14532d;color:#fff;padding:10px 16px;margin:0 -16px 14px;'
+               'display:flex;gap:8px 16px;align-items:center;flex-wrap:wrap;'
                'font-family:-apple-system,sans-serif}'
                'header.cmnav a{color:#fff;text-decoration:none;white-space:nowrap;padding:4px 2px}'
                'header.cmnav a.active{font-weight:bold;border-bottom:3px solid #fbbf24}'
-               'header.cmnav .who{margin-left:auto;color:#d1fae5;font-size:13px;white-space:nowrap}'
+               'header.cmnav .who{margin-left:auto;color:#d1fae5;font-size:13px;overflow-wrap:anywhere}'
                'header.cmnav button{background:#64748b;color:#fff;border:0;padding:7px 13px;border-radius:8px;cursor:pointer}'
+               '@media(max-width:640px){body{padding:0 10px 20px}header.cmnav{gap:4px 10px;padding:8px 10px;margin:0 -10px 12px}'
+               'header.cmnav .who{margin-left:0;width:100%}}'
                '</style><header class=cmnav>' + nav + '</header>')
         h = h.replace("<body>", "<body>" + bar, 1)
         if q.get("from") == "map":
@@ -795,16 +868,23 @@ class H(BaseHTTPRequestHandler):
             body += f"""<div class=card><b>批次分級</b>
             <label style='margin-left:10px'><input type=checkbox id=selall style='width:auto'> 全選（目前清單 {len(rows)} 筆）</label>
             <span class=mut id=selcount>已選 0 筆</span>
-            <form method=post action=/batch-grade id=batchform style='display:inline-flex;gap:6px;align-items:center;margin-left:10px'>
-            <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=ids id=batchids>
+            <form method=post action=/batch-grade id=batchform style='display:inline-flex;gap:6px;align-items:center;margin-left:10px;flex-wrap:wrap'>
+            <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=ids class=batchids>
             <select name=grade style='width:auto;margin:0'><option value=A>指定 A 級</option><option value=B>指定 B 級</option>
             <option value=C>指定 C 級</option><option value=clear>清除分級</option></select>
             <button>套用批次分級</button></form>
+            <form method=post action=/batch-products id=batchprodform style='display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap'>
+            <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=ids class=batchids>
+            <b>產品標籤</b>
+            <select name=mode style='width:auto;margin:0'><option value=add>批次加上</option><option value=remove>批次移除</option></select>
+            {''.join(f"<label style='flex:none'><input type=checkbox name=prod{i} value='{esc(t)}' style='width:auto'> {esc(t)}</label>" for i,t in enumerate(product_tag_names(c, user['id'])))}
+            <button>套用批次標籤</button>
+            <a class=mut href=/products>管理標籤</a></form>
             <script>
             const boxes=()=>[...document.querySelectorAll('.selbox')];
             function upd(){{const n=boxes().filter(b=>b.checked).length;
               document.getElementById('selcount').textContent='已選 '+n+' 筆';
-              document.getElementById('batchids').value=boxes().filter(b=>b.checked).map(b=>b.value).join(',')}}
+              document.querySelectorAll('.batchids').forEach(el=>el.value=boxes().filter(b=>b.checked).map(b=>b.value).join(','))}}
             document.addEventListener('change',e=>{{
               if(e.target.id==='selall')boxes().forEach(b=>b.checked=e.target.checked);
               if(e.target.classList&&e.target.classList.contains('selco'))
@@ -814,16 +894,22 @@ class H(BaseHTTPRequestHandler):
               const n=boxes().filter(b=>b.checked).length;
               if(!n){{e.preventDefault();alert('請先勾選聯絡人');return}}
               if(!confirm('確定將 '+n+' 筆套用所選分級？'))e.preventDefault()}});
+            document.getElementById('batchprodform').addEventListener('submit',e=>{{upd();
+              const n=boxes().filter(b=>b.checked).length;
+              const tags=[...e.target.querySelectorAll('input[type=checkbox]:checked')].map(b=>b.value);
+              if(!n){{e.preventDefault();alert('請先勾選聯絡人');return}}
+              if(!tags.length){{e.preventDefault();alert('請先勾選產品標籤');return}}
+              const mode=e.target.querySelector('select[name=mode]').value==='remove'?'移除':'加上';
+              if(!confirm('確定將 '+n+' 筆'+mode+'標籤：'+tags.join('、')+'？'))e.preventDefault()}});
             </script></div>"""
         for comp, ds in groups.items():
             co_box = (f"<label class=mut style='font-weight:normal'><input type=checkbox class=selco data-company=\"{esc(comp)}\" style='width:auto'> 選此公司</label>"
                       if user["role"] != "viewer" else "")
             body += f"<div class=card><h3>{esc(comp)} <span class=mut>{len(ds)}</span> {co_box}</h3><table>"
             for d in ds:
-                thumb = f"<img loading=lazy src='/thumb/{user['id']}/{d['id']}/front' style='width:64px;border-radius:6px'>" if has_photo(user["id"], d["id"], "front") else ""
                 sel = (f"<input type=checkbox class=selbox value=\"{esc(d['id'])}\" data-company=\"{esc(comp)}\" style='width:auto'>"
                        if user["role"] != "viewer" else "")
-                body += (f"<tr><td style='width:28px'>{sel}</td><td style='width:72px'>{thumb}</td>"
+                body += (f"<tr><td style='width:28px'>{sel}</td>"
                          f"<td><a href='/c/{d['id']}'><b>{esc(d['name'])}</b></a> {grade_badge(d.get('grade',''))} {esc(d['name_alt'])}<br>"
                          f"<span class=mut>{esc(d['title'])} {esc(d['department'])}</span><br>"
                          f"{''.join(f'<span class=tag>{esc(t)}</span>' for t in d['labels'])}{product_badges(d['products'])}"
@@ -854,10 +940,17 @@ class H(BaseHTTPRequestHandler):
             if f == "email": v = f"<a href='mailto:{esc(d[f])}'>{v}</a>"
             if f in ("phone", "mobile"): v = f"<a href='tel:{esc(d[f])}'>{v}</a>"
             rows += f"<tr><th style='width:130px'>{LABELS[f]}</th><td>{v}</td></tr>"
-        photos = ""
-        for side, lab in (("front", "正面"), ("back", "背面")):
-            if has_photo(owner, cid, side):
-                photos += f"<div><p class=mut>{lab}（點按放大）</p><img class=cardimg src='/photo/{owner}/{cid}/{side}' onclick='zoom(this.src)'></div>"
+        photo_items = [[lab, f"/photo/{owner}/{cid}/{side}"] for side, lab in (("front", "正面"), ("back", "背面"))
+                       if has_photo(owner, cid, side)]
+        if photo_items:
+            photos = (f"<button class=gray onclick='showDetailPhotos(this)'>顯示照片（{len(photo_items)} 面）</button>"
+                      f"<div id=detailphotos></div>"
+                      f"<script>function showDetailPhotos(b){{b.style.display='none';"
+                      f"document.getElementById('detailphotos').innerHTML="
+                      f"{json.dumps(photo_items, ensure_ascii=False)}.map(function(it){{return "
+                      f"'<div><p class=mut>'+it[0]+'（點按放大）</p><img class=cardimg src=\"'+it[1]+'\" onclick=\"zoom(this.src)\"></div>'}}).join('')}}</script>")
+        else:
+            photos = ""
         links = c.execute("SELECT * FROM links WHERE owner_id=? AND (from_id=? OR to_id=?)", (owner, cid, cid)).fetchall()
         link_html = ""
         for L in links:
@@ -933,13 +1026,22 @@ class H(BaseHTTPRequestHandler):
                 inputs += f"<label>{LABELS[f]}</label><input type=date name={f} value='{esc(d.get(f,''))}'>"
             else:
                 inputs += f"<label>{LABELS[f]}</label><input name={f} value='{esc(d.get(f,''))}'>"
+        tag_names = product_tag_names(c, user["id"])
+        cur_photos = ""
+        if cid:
+            for side, lab in (("front", "正面"), ("back", "背面")):
+                if has_photo(user["id"], cid, side):
+                    cur_photos += (f"<div style='flex:1;min-width:220px'><p class=mut>現有{lab}照片</p>"
+                                   f"<img class=cardimg src='/photo/{user['id']}/{cid}/{side}'></div>")
+            if cur_photos:
+                cur_photos = f"<div style='display:flex;gap:12px;flex-wrap:wrap;margin:10px 0'>{cur_photos}</div>"
         body = f"""<div class=card><h2>{'編輯' if cid else '新增'}聯絡人</h2>
         <form method=post action=/save enctype='multipart/form-data'>
         <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=id value="{esc(cid or '')}">
         {inputs}<label>標籤（逗號分隔）</label><input name=labels value="{esc(','.join(d['labels']))}">
-        <label>產品興趣標籤</label><div class=row>{''.join(f"<label style='flex:none'><input type=checkbox name=prod{i} value='{esc(t)}' style='width:auto' {'checked' if t in d['products'] else ''}> {esc(t)}</label>" for i,t in enumerate(PRODUCT_PRESETS))}</div>
-        <input name=products_custom placeholder="自訂產品標籤（逗號分隔）" value="{esc(','.join(t for t in d['products'] if t not in PRODUCT_PRESETS))}">
-        <label>正面照片（JPEG，上限 8MB）</label><input type=file name=photo_front accept=image/jpeg>
+        <label>產品興趣標籤（<a href=/products>管理標籤</a>）</label><div class=row>{''.join(f"<label style='flex:none'><input type=checkbox name=prod{i} value='{esc(t)}' style='width:auto' {'checked' if t in d['products'] else ''}> {esc(t)}</label>" for i,t in enumerate(tag_names))}</div>
+        <input name=products_custom placeholder="新增自訂產品標籤（逗號分隔，存檔後加入標籤清單）" value="{esc(','.join(t for t in d['products'] if t not in tag_names))}">
+        {cur_photos}<label>正面照片（JPEG，上限 8MB）</label><input type=file name=photo_front accept=image/jpeg>
         <label>背面照片</label><input type=file name=photo_back accept=image/jpeg>
         <button>儲存</button></form>
         {f'''<form method=post action=/delete style='margin-top:12px'><input type=hidden name=csrf value="{esc(user['_csrf'])}">
@@ -1040,13 +1142,41 @@ class H(BaseHTTPRequestHandler):
                 body += "</table>"
             body += "</div>"
             return self.send_html(page(f"產品 {tag}", body, user))
-        all_tags = list(PRODUCT_PRESETS) + sorted(t for t in tags if t not in PRODUCT_PRESETS)
-        body = "<div class=card><h2>產品興趣標籤</h2><p class=mut>點產品反查客戶清單；在聯絡人編輯頁可勾選預設標籤或自訂。</p><div class=row>"
+        all_tags = product_tag_names(c, user["id"])
+        # 聯絡人身上有、但不在清單的舊標籤（理論上遷移已收）一併顯示，避免遺失
+        all_tags += sorted(t for t in tags if t not in all_tags)
+        can_write = user["role"] != "viewer"
+        msg = q.get("msg", "")
+        body = (f"<div class=card style='background:#dcfce7'>{esc(msg)}</div>" if msg else "")
+        body += "<div class=card><h2>產品興趣標籤</h2><p class=mut>點產品反查客戶清單；在聯絡人編輯頁勾選。標籤清單為你自己的池，可自行新增、改名、刪除（刪除會一併移除已標記聯絡人的該標籤）。</p><div class=row>"
         for t in all_tags:
-            body += (f"<a class=card style='text-decoration:none;color:inherit;text-align:center' "
-                     f"href='/products?tag={urllib.parse.quote(t)}'><div style='font-size:24px;font-weight:bold'>{tags.get(t, 0)}</div>"
+            body += (f"<div class=card style='text-align:center;min-width:150px'>"
+                     f"<a style='text-decoration:none;color:inherit' href='/products?tag={urllib.parse.quote(t)}'>"
+                     f"<div style='font-size:24px;font-weight:bold'>{tags.get(t, 0)}</div>"
                      f"<div>{esc(t)}</div><div class=mut>位客戶</div></a>")
-        body += "</div></div>"
+            if can_write:
+                body += (f"<button class=gray style='padding:5px 12px;font-size:13px;margin-top:8px' "
+                         f"onclick=\"this.style.display='none';this.nextElementSibling.style.display='block'\">修改</button>"
+                         f"<div style='display:none'>"
+                         f"<form method=post action=/products/rename style='display:flex;gap:4px;margin-top:8px'>"
+                         f"<input type=hidden name=csrf value='{esc(user['_csrf'])}'><input type=hidden name=old value='{esc(t)}'>"
+                         f"<input name=new value='{esc(t)}' maxlength=40 style='margin:0;padding:5px;font-size:13px'>"
+                         f"<button class=gray style='padding:5px 9px;font-size:13px'>改名</button></form>"
+                         f"<form method=post action=/products/delete style='margin-top:4px;display:inline' "
+                         f"onsubmit=\"return confirm('刪除標籤「{esc(t)}」？已標記的 {tags.get(t, 0)} 位聯絡人將一併移除此標籤。')\">"
+                         f"<input type=hidden name=csrf value='{esc(user['_csrf'])}'><input type=hidden name=tag value='{esc(t)}'>"
+                         f"<button class=red style='padding:5px 9px;font-size:13px'>刪除</button></form> "
+                         f"<button class=gray style='padding:5px 9px;font-size:13px;margin-top:4px' "
+                         f"onclick=\"this.parentElement.style.display='none';this.parentElement.previousElementSibling.style.display=''\">取消</button>"
+                         f"</div>")
+            body += "</div>"
+        body += "</div>"
+        if can_write:
+            body += (f"<form method=post action=/products/add style='display:flex;gap:6px;max-width:520px;margin-top:10px'>"
+                     f"<input type=hidden name=csrf value='{esc(user['_csrf'])}'>"
+                     f"<input name=tag maxlength=40 placeholder='新增產品標籤名稱' required style='margin:0'>"
+                     f"<button style='white-space:nowrap'>新增標籤</button></form>")
+        body += "</div>"
         self.send_html(page("產品標籤", body, user))
 
     def build_graph(self, c, user, all_pool=False):
@@ -1210,7 +1340,7 @@ class H(BaseHTTPRequestHandler):
                 n["vx"] = (n["vx"] + (cx - n["x"]) * 0.0012 * cool) * 0.72
                 n["vy"] = (n["vy"] + (cy - n["y"]) * 0.002 * cool) * 0.72
                 n["x"] += max(-20, min(20, n["vx"])); n["y"] += max(-20, min(20, n["vy"]))
-        def eff(n): return max(n["r"] + 26, min(len(str(n.get("name") or "")), 9) * 11)
+        def eff(n): return max(n["r"] + 26, min(len(str(n.get("name") or "")), 9) * 11, min(len(str(n.get("company") or "")), 8) * 8)
         for _ in range(120):
             moved = 0
             for i in range(len(ns)):
@@ -1227,7 +1357,7 @@ class H(BaseHTTPRequestHandler):
             if not moved: break
         if ns:
             minx = min(n["x"] - eff(n) for n in ns); maxx = max(n["x"] + eff(n) for n in ns)
-            miny = min(n["y"] - n["r"] for n in ns); maxy = max(n["y"] + n["r"] + 44 for n in ns)
+            miny = min(n["y"] - n["r"] for n in ns); maxy = max(n["y"] + n["r"] + 62 for n in ns)
             mg = 70
             s = min(3, (W - 2 * mg) / max(maxx - minx, 1), (H - 2 * mg - 40) / max(maxy - miny, 1))
             sx = max(1, min(2.0, (W - 2 * mg) / max((maxx - minx) * s, 1)))
@@ -1237,7 +1367,7 @@ class H(BaseHTTPRequestHandler):
                 n["x"] = W / 2 + (n["x"] - ccx) * s * sx
                 n["y"] = n["y"] * s + oy
                 n["x"] = max(eff(n) + 6, min(W - eff(n) - 6, n["x"]))
-                n["y"] = max(n["r"] + 46, min(H - n["r"] - 48, n["y"]))
+                n["y"] = max(n["r"] + 46, min(H - n["r"] - 66, n["y"]))
         return ns
 
     def map_export_data(self, c, user, q):
@@ -1279,30 +1409,7 @@ class H(BaseHTTPRequestHandler):
                 label = "外部介紹人" if anon else n["name"]
             else:
                 ring = CAT.get(n.get("category"), "#8a948e")
-                photo = ""
-                if not anon and n.get("front"):
-                    p = photo_path(n["owner"], n["id"], "front")
-                    if os.path.exists(p):
-                        raw = open(p, "rb").read()
-                        try:
-                            from PIL import Image as _Im
-                            _im = _Im.open(io.BytesIO(raw)).convert("RGB")
-                            _im.thumbnail((240, 240))
-                            _buf = io.BytesIO(); _im.save(_buf, "JPEG", quality=80)
-                            raw = _buf.getvalue()
-                        except Exception:
-                            pass
-                        b64 = base64.b64encode(raw).decode()
-                        cid = re.sub(r"[^A-Za-z0-9_-]", "_", n["id"])
-                        photo = (f"<defs><clipPath id='cp-{cid}'><circle cx='{x:.1f}' cy='{y:.1f}' r='{r}'/></clipPath></defs>"
-                                 f"<image href='data:image/jpeg;base64,{b64}' x='{x - r * 1.5:.1f}' y='{y - r:.1f}' width='{r * 3:.1f}' height='{r * 2:.1f}' "
-                                 f"preserveAspectRatio='xMidYMid slice' clip-path='url(#cp-{cid})'/>")
-                if photo:
-                    out.append(photo + f"<circle cx='{x:.1f}' cy='{y:.1f}' r='{r}' fill='none' stroke='{ring}' stroke-width='3.5'/>")
-                else:
-                    initial = "?" if anon else (n["name"] or "?")[:1]
-                    out.append(f"<circle cx='{x:.1f}' cy='{y:.1f}' r='{r}' fill='{ring}' stroke='#fff' stroke-width='2'/>"
-                               f"<text x='{x:.1f}' y='{y + 6:.1f}' text-anchor='middle' font-size='16' fill='#fff' font-weight='bold'>{esc(initial)}</text>")
+                out.append(f"<circle cx='{x:.1f}' cy='{y:.1f}' r='{r}' fill='{ring}' stroke='#fff' stroke-width='2'/>")
                 label = (n.get("company") or f"聯絡人{i}") if anon else (n["name"] + (f" [{n['grade']}]" if n.get("grade") else ""))
             if label:
                 out.append(f"<text x='{x:.1f}' y='{y + r + 20:.1f}' text-anchor='middle' font-size='16' fill='#1c2733' "
@@ -1311,6 +1418,21 @@ class H(BaseHTTPRequestHandler):
             if prods and not n.get("me"):
                 out.append(f"<text x='{x:.1f}' y='{y + r + 39:.1f}' text-anchor='middle' font-size='12' fill='#3730a3' "
                            f"style='paint-order:stroke;stroke:#fffdf8;stroke-width:3'>{esc('、'.join(prods)[:26])}</text>")
+        if not anon:
+            groups = {}
+            for n in nodes:
+                if not n.get("me") and not n.get("external") and n.get("company"):
+                    groups.setdefault(n["company"], []).append(n)
+            for co in sorted(groups):
+                ms = groups[co]
+                cx = sum(n["x"] for n in ms) / len(ms)
+                top = min(n["y"] - n["r"] for n in ms)
+                text = str(co)[:14] + (f" · {len(ms)}人" if len(ms) > 1 else "")
+                w = max(70, len(text) * 15 + 22); lh = 26
+                lx = max(w / 2 + 4, min(W - w / 2 - 4, cx)); ly = max(84, top - lh / 2 - 12)
+                out.append(f"<g class='grouplabel'><rect x='{lx - w / 2:.1f}' y='{ly - lh / 2:.1f}' width='{w:.1f}' height='{lh}' "
+                           f"rx='{lh / 2}' fill='#14532d' opacity='0.92'/>"
+                           f"<text x='{lx:.1f}' y='{ly + 5:.1f}' text-anchor='middle' font-size='14' font-weight='bold' fill='#fff'>{esc(text)}</text></g>")
         out.append("</svg>")
         return "".join(out)
 
@@ -1365,29 +1487,7 @@ class H(BaseHTTPRequestHandler):
                 label = "外部介紹人" if anon else n["name"]
             else:
                 ring = hexrgb(CAT.get(n.get("category"), "#8a948e"))
-                pasted = False
-                if not anon and n.get("front"):
-                    p = photo_path(n["owner"], n["id"], "front")
-                    if os.path.exists(p):
-                        try:
-                            ph = Image.open(p).convert("RGB")
-                            side = min(ph.size)
-                            ph = ph.crop(((ph.width - side) // 2, (ph.height - side) // 2,
-                                          (ph.width + side) // 2, (ph.height + side) // 2))
-                            d = int(r * 2)
-                            ph = ph.resize((d, d))
-                            mask = Image.new("L", (d, d), 0)
-                            ImageDraw.Draw(mask).ellipse([0, 0, d, d], fill=255)
-                            img.paste(ph, (int(x - r), int(y - r)), mask)
-                            pasted = True
-                        except Exception:
-                            pasted = False
-                if pasted:
-                    dr.ellipse([x - r, y - r, x + r, y + r], outline=ring, width=4)
-                else:
-                    dr.ellipse([x - r, y - r, x + r, y + r], fill=ring, outline=(255, 255, 255), width=3)
-                    dr.text((x, y), "?" if anon else (n["name"] or "?")[:1],
-                            fill=(255, 255, 255), font=font(16), anchor="mm")
+                dr.ellipse([x - r, y - r, x + r, y + r], fill=ring, outline=(255, 255, 255), width=3)
                 label = (n.get("company") or f"聯絡人{i}") if anon else (n["name"] + (f" [{n['grade']}]" if n.get("grade") else ""))
             if label:
                 dr.text((x, y + r + 14 * S), str(label)[:14], fill=(28, 39, 51), font=font(16),
@@ -1396,6 +1496,20 @@ class H(BaseHTTPRequestHandler):
             if prods and not n.get("me"):
                 dr.text((x, y + r + 34 * S), "、".join(prods)[:26], fill=(55, 48, 163), font=font(12),
                         anchor="mm", stroke_width=3, stroke_fill=(255, 253, 248))
+        if not anon:
+            groups = {}
+            for n in nodes:
+                if not n.get("me") and not n.get("external") and n.get("company"):
+                    groups.setdefault(n["company"], []).append(n)
+            for co in sorted(groups):
+                ms = groups[co]
+                cx = sum(n["x"] for n in ms) / len(ms) * S
+                top = min(n["y"] - n["r"] for n in ms) * S
+                text = str(co)[:14] + (f" · {len(ms)}人" if len(ms) > 1 else "")
+                w = max(88, len(text) * 19 + 28); lh = 33
+                lx = max(w / 2 + 5, min(W - w / 2 - 5, cx)); ly = max(105, top - lh / 2 - 15)
+                dr.rounded_rectangle([lx - w / 2, ly - lh / 2, lx + w / 2, ly + lh / 2], radius=lh / 2, fill=(20, 83, 45))
+                dr.text((lx, ly), text, fill=(255, 255, 255), font=font(14), anchor="mm")
         buf = io.BytesIO(); img.save(buf, "PNG")
         return buf.getvalue()
 
@@ -1655,6 +1769,32 @@ class H(BaseHTTPRequestHandler):
                   f"count={len(done)} ids={','.join(done)}"); c.commit()
             label = f"{new_grade} 級" if new_grade else "清除分級"
             return self.redirect("/?msg=" + urllib.parse.quote(f"批次分級完成：{len(done)} 筆已套用「{label}」"))
+        if path == "/batch-products":
+            mode = str(f.get("mode", "add"))
+            if mode not in ("add", "remove"):
+                return self.send_html(page("錯誤", "<div class=card>套用模式不正確</div>", user), 400)
+            ids = [x.strip() for x in str(f.get("ids", "")).split(",") if x.strip()][:500]
+            tags = clean_products([f[f"prod{i}"] for i in range(60) if f.get(f"prod{i}")])
+            if not ids:
+                return self.send_html(page("錯誤", "<div class=card>未勾選任何聯絡人</div>", user), 400)
+            if not tags:
+                return self.send_html(page("錯誤", "<div class=card>未勾選任何產品標籤</div>", user), 400)
+            register_product_tags(c, user["id"], tags)
+            done = []
+            for cid in ids:
+                r = c.execute("SELECT products FROM contacts WHERE owner_id=? AND id=? AND deleted_at IS NULL",
+                              (user["id"], cid)).fetchone()
+                if not r: continue
+                ps = parse_list(r["products"])
+                new_ps = clean_products(ps + tags) if mode == "add" else [t for t in ps if t not in tags]
+                c.execute("UPDATE contacts SET products=?,updated=? WHERE owner_id=? AND id=?",
+                          (json.dumps(new_ps, ensure_ascii=False), ts(), user["id"], cid))
+                done.append(cid)
+            audit(c, user["email"], "batch_products", mode,
+                  f"tags={','.join(tags)} count={len(done)} ids={','.join(done)}"); c.commit()
+            verb = "加上" if mode == "add" else "移除"
+            return self.redirect("/?msg=" + urllib.parse.quote(
+                f"批次標籤完成：{len(done)} 筆已{verb}「{'、'.join(tags)}」"))
         if path == "/delete":
             c.execute("UPDATE contacts SET deleted_at=? WHERE owner_id=? AND id=?", (ts(), user["id"], f["id"]))
             audit(c, user["email"], "soft_delete", f["id"]); c.commit(); return self.redirect("/")
@@ -1667,6 +1807,8 @@ class H(BaseHTTPRequestHandler):
                 p = photo_path(user["id"], f["id"], side)
                 if os.path.exists(p): os.remove(p)
             audit(c, user["email"], "purge", f["id"]); c.commit(); return self.redirect("/trash")
+        if path in ("/products/add", "/products/delete", "/products/rename"):
+            return self.product_tag_post(c, user, path, f)
         if path in ("/interaction/save", "/interaction/delete"):
             return self.interaction_post(c, user, path, f)
         if path == "/crm/bind-code":
@@ -1687,6 +1829,57 @@ class H(BaseHTTPRequestHandler):
             if user["role"] != "admin": return self.send_html("403", 403)
             return self.admin_post(c, user, path, f)
         return self.send_html("404", 404)
+
+    def product_tag_post(self, c, user, path, f):
+        owner = user["id"]
+        ensure_product_tag_defs(c, owner)
+        if path == "/products/add":
+            tag = str(f.get("tag", "")).strip()[:40]
+            if not tag:
+                return self.send_html(page("錯誤", "<div class=card>標籤名稱必填</div>", user), 400)
+            cur = c.execute("INSERT OR IGNORE INTO product_tag_defs(owner_id,name,created) VALUES(?,?,?)",
+                            (owner, tag, ts()))
+            audit(c, user["email"], "product_tag_add", tag, "new" if cur.rowcount else "exists")
+            c.commit()
+            return self.redirect("/products?msg=" + urllib.parse.quote(
+                f"標籤「{tag}」已新增" if cur.rowcount else f"標籤「{tag}」已存在"))
+        if path == "/products/delete":
+            tag = str(f.get("tag", "")).strip()
+            removed = 0
+            for r in c.execute("SELECT id,products FROM contacts WHERE owner_id=?", (owner,)).fetchall():
+                ps = parse_list(r["products"])
+                if tag in ps:
+                    ps = [t for t in ps if t != tag]
+                    c.execute("UPDATE contacts SET products=?,updated=? WHERE owner_id=? AND id=?",
+                              (json.dumps(ps, ensure_ascii=False), ts(), owner, r["id"]))
+                    removed += 1
+            c.execute("DELETE FROM product_tag_defs WHERE owner_id=? AND name=?", (owner, tag))
+            audit(c, user["email"], "product_tag_delete", tag, f"removed_from={removed}")
+            c.commit()
+            return self.redirect("/products?msg=" + urllib.parse.quote(
+                f"標籤「{tag}」已刪除，自 {removed} 位聯絡人移除"))
+        # rename
+        old = str(f.get("old", "")).strip(); new = str(f.get("new", "")).strip()[:40]
+        if not old or not new:
+            return self.send_html(page("錯誤", "<div class=card>新名稱必填</div>", user), 400)
+        if old == new:
+            return self.redirect("/products")
+        if c.execute("SELECT 1 FROM product_tag_defs WHERE owner_id=? AND name=?", (owner, new)).fetchone():
+            return self.send_html(page("錯誤", f"<div class=card>標籤「{esc(new)}」已存在，請改用其他名稱或先刪除。</div>", user), 400)
+        changed = 0
+        for r in c.execute("SELECT id,products FROM contacts WHERE owner_id=?", (owner,)).fetchall():
+            ps = parse_list(r["products"])
+            if old in ps:
+                ps = clean_products([new if t == old else t for t in ps])
+                c.execute("UPDATE contacts SET products=?,updated=? WHERE owner_id=? AND id=?",
+                          (json.dumps(ps, ensure_ascii=False), ts(), owner, r["id"]))
+                changed += 1
+        c.execute("UPDATE product_tag_defs SET name=? WHERE owner_id=? AND name=?", (new, owner, old))
+        if not c.execute("SELECT 1 FROM product_tag_defs WHERE owner_id=? AND name=?", (owner, new)).fetchone():
+            c.execute("INSERT OR IGNORE INTO product_tag_defs(owner_id,name,created) VALUES(?,?,?)", (owner, new, ts()))
+        audit(c, user["email"], "product_tag_rename", old, f"->{new} changed={changed}")
+        c.commit()
+        return self.redirect("/products?msg=" + urllib.parse.quote(f"標籤已改名為「{new}」（{changed} 位聯絡人）"))
 
     def interaction_post(self, c, user, path, f):
         cid = str(f.get("contact_id", ""))
@@ -1821,6 +2014,8 @@ class H(BaseHTTPRequestHandler):
                 vals = [cid, user["id"]] + [str(d.get(x, "") or "") for x in FIELDS] + [json.dumps(parse_list(d.get("labels")), ensure_ascii=False),
                         json.dumps(clean_products(parse_list(d.get("products"))), ensure_ascii=False), "json-import", ts(), ts()]
                 c.execute(f"INSERT OR IGNORE INTO contacts({','.join(cols)}) VALUES({','.join('?'*len(cols))})", vals); n += 1
+            for d in payload.get("contacts", []):
+                register_product_tags(c, user["id"], clean_products(parse_list(d.get("products"))))
             audit(c, user["email"], "import_json", "", str(n)); c.commit()
             return self.send_html(page("匯入", f"<div class=card>已處理 {n} 筆（既有 id 不覆蓋）。</div>", user))
         # /save
@@ -1829,8 +2024,9 @@ class H(BaseHTTPRequestHandler):
         if vals.get("grade") not in GRADES: vals["grade"] = ""
         if not vals["name"]: return self.send_html(page("錯誤", "<div class=card>姓名必填</div>", user), 400)
         labels = [x.strip() for x in re.split(r"[,，、;；]", fields.get("labels", "")) if x.strip()][:30]
-        products = clean_products([fields[f"prod{i}"] for i in range(len(PRODUCT_PRESETS)) if fields.get(f"prod{i}")]
+        products = clean_products([fields[f"prod{i}"] for i in range(60) if fields.get(f"prod{i}")]
                                   + [x for x in re.split(r"[,，、;；]", fields.get("products_custom", "")) if x.strip()])
+        register_product_tags(c, user["id"], products)
         exists = c.execute("SELECT 1 FROM contacts WHERE owner_id=? AND id=?", (user["id"], cid)).fetchone()
         if exists:
             c.execute(f"UPDATE contacts SET {','.join(f+'=?' for f in FIELDS)},labels=?,products=?,updated=? WHERE owner_id=? AND id=?",
