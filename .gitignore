@@ -12,3 +12,5 @@ models/*.onnx
 relay/state*
 relay/work/
 auto-import-state.json
+contacts/backup-sync/staging/
+contacts/backup-sync/sync.log

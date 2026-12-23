@@ -24,6 +24,7 @@ ROLES = {"admin":"管理員","editor":"編輯者","viewer":"唯讀者"}
 GRADES = ["A", "B", "C"]
 ITYPES = ["拜訪", "電話", "郵件", "展會", "認識", "其他"]
 GRADE_BADGE = {"A": "#b91c1c", "B": "#d97706", "C": "#64748b"}
+PRODUCT_PRESETS = ["Cover Tape", "TIM 導熱", "ESD 防靜電", "CPO 矽光子", "GaN"]
 
 def now(): return datetime.now(TZ)
 def ts(): return now().isoformat(timespec="seconds")
@@ -56,6 +57,7 @@ def init_db():
     cols = [r[1] for r in c.execute("PRAGMA table_info(contacts)")]
     for f in FIELDS:
         if f not in cols: c.execute(f"ALTER TABLE contacts ADD COLUMN {f} TEXT DEFAULT ''")
+    if "products" not in cols: c.execute("ALTER TABLE contacts ADD COLUMN products TEXT DEFAULT '[]'")
     # 回填建檔互動：無任何互動的聯絡人補一筆（日期用建檔日）
     for r in c.execute("SELECT owner_id,id,met_at,created FROM contacts WHERE deleted_at IS NULL").fetchall():
         if not c.execute("SELECT 1 FROM interactions WHERE owner_id=? AND contact_id=?", (r["owner_id"], r["id"])).fetchone():
@@ -75,11 +77,34 @@ def send_mail(to, subject, body):
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as s:
         s.starttls(); s.login(SMTP_USER, SMTP_PASS); s.send_message(m)
 
+def parse_list(v):
+    if isinstance(v, list): return [str(x) for x in v if str(x).strip()]
+    try:
+        x = json.loads(v or "[]")
+        return [str(i) for i in x if str(i).strip()] if isinstance(x, list) else []
+    except Exception: return []
+
 def contact_dict(r):
     d = {k: r[k] for k in r.keys()}
-    try: d["labels"] = json.loads(d.get("labels") or "[]")
-    except Exception: d["labels"] = []
+    d["labels"] = parse_list(d.get("labels"))
+    d["products"] = parse_list(d.get("products"))
     return d
+
+def clean_products(items):
+    out = []
+    for x in items:
+        x = str(x).strip()[:40]
+        if x and x not in out: out.append(x)
+    return out[:20]
+
+def product_tags(c, owner):
+    tags = {}
+    for r in c.execute("SELECT products FROM contacts WHERE owner_id=? AND deleted_at IS NULL", (owner,)):
+        for t in parse_list(r["products"]): tags[t] = tags.get(t, 0) + 1
+    return tags
+
+def product_badges(products):
+    return "".join(f"<a class=tag style='background:#e0e7ff;text-decoration:none;color:#3730a3' href='/products?tag={urllib.parse.quote(t)}'>{esc(t)}</a>" for t in products)
 
 def parse_date(v):
     try: return datetime.strptime(str(v)[:10], "%Y-%m-%d").date()
@@ -126,8 +151,10 @@ def has_photo(owner, cid, side):
     return os.path.exists(photo_path(owner, cid, side))
 
 CSS = """*{box-sizing:border-box}body{font-family:-apple-system,'PingFang TC','Microsoft JhengHei',sans-serif;margin:0;background:#f4f6f8;color:#1c2733;font-size:16px}
-header{background:#14532d;color:#fff;padding:10px 14px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-header a{color:#fff;text-decoration:none}main{max-width:980px;margin:0 auto;padding:14px}
+header{background:#14532d;color:#fff;padding:10px 14px;display:flex;gap:14px;align-items:center;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;scrollbar-width:thin}
+header a{color:#fff;text-decoration:none;white-space:nowrap;padding:4px 2px}
+header a.active{font-weight:bold;border-bottom:3px solid #fbbf24}
+header .who{margin-left:auto;color:#d1fae5;font-size:13px;white-space:nowrap}main{max-width:980px;margin:0 auto;padding:14px}
 .card{background:#fff;border-radius:10px;padding:14px;margin:10px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}
 input,select,textarea{width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:8px;margin:4px 0 10px;font-size:16px}
 button,.btn{background:#15803d;color:#fff;border:0;padding:9px 16px;border-radius:8px;cursor:pointer;text-decoration:none;display:inline-block;font-size:15px}
@@ -140,13 +167,33 @@ img.cardimg{max-width:100%;border-radius:8px;cursor:zoom-in}
 #zoom img{position:absolute;transform-origin:0 0;max-width:none}
 @media(max-width:640px){body{font-size:15px}td,th{padding:5px}}"""
 
-def page(title, body, user=None):
-    nav = ""
-    if user:
-        nav = f"""<a href="/">聯絡人</a>{'<a href="/scan">掃描名片</a>' if user['role']!='viewer' else ''}<a href="/map">地圖</a><a href="/crm">CRM</a><a href="/trash">回收站</a>
-        {'<a href="/admin">管理</a>' if user['role']=='admin' else ''}<span style="margin-left:auto" class="mut">{esc(user['email'])}（{ROLES.get(user['role'],user['role'])}）</span>
-        <form method="post" action="/logout" style="display:inline"><input type="hidden" name="csrf" value="{esc(user['_csrf'])}"><button class="gray">登出</button></form>"""
-    return f"<!doctype html><html lang=zh-Hant><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{esc(title)}</title><style>{CSS}</style></head><body><header><b>人脈管理器</b>{nav}</header><main>{body}</main></body></html>"
+NAV_ITEMS = [("/today", "今日待辦"), ("/", "聯絡人"), ("/products", "產品"),
+             ("/scan", "掃描名片"), ("/map", "地圖"), ("/crm", "CRM"),
+             ("/trash", "回收站"), ("/admin", "管理")]
+NAV_ACTIVE_BY_TITLE = {"今日待辦": "/today", "聯絡人": "/", "編輯": "/", "產品標籤": "/products",
+                       "掃描名片": "/scan", "人脈地圖": "/map", "CRM": "/crm",
+                       "回收站": "/trash", "管理": "/admin", "稽核": "/admin"}
+
+def nav_items(user):
+    return [(h, t) for h, t in NAV_ITEMS
+            if not (h == "/scan" and user["role"] == "viewer")
+            and not (h == "/admin" and user["role"] != "admin")]
+
+def nav_html(user, active=""):
+    links = "".join(
+        f'<a href="{h}"{" class=active aria-current=page" if h == active else ""}>{t}</a>'
+        for h, t in nav_items(user))
+    return (f"<b>人脈管理器</b>{links}"
+            f"<span class=who>{esc(user['email'])}（{ROLES.get(user['role'], user['role'])}）</span>"
+            f'<form method="post" action="/logout" style="display:inline">'
+            f'<input type="hidden" name="csrf" value="{esc(user["_csrf"])}">'
+            f'<button class="gray">登出</button></form>')
+
+def page(title, body, user=None, active=None):
+    if active is None:
+        active = NAV_ACTIVE_BY_TITLE.get(title, "/products" if str(title).startswith("產品 ") else "")
+    nav = nav_html(user, active) if user else "<b>人脈管理器</b>"
+    return f"<!doctype html><html lang=zh-Hant><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{esc(title)}</title><style>{CSS}</style></head><body><header>{nav}</header><main>{body}</main></body></html>"
 
 
 MAP_TEMPLATE = r"""
@@ -171,6 +218,11 @@ main{max-width:none;margin:0;padding:0}body{overflow-x:hidden}
 __PHOTO_BTN____ALL_BTN__
 <button class=gray id=zin>＋</button><button class=gray id=zout>－</button><button class=gray id=zfit>適配全圖</button><button class=gray id=zreset>重設</button><button class=gray id=zfull>全螢幕</button>
 <label class=mut>聚焦 <select id=focus><option value=''>全部人脈</option></select></label>
+<label class=mut>產品 <select id=prodfilter><option value=''>全部產品</option></select></label>
+<span id=exportbox><a class='btn gray' id=exp-png href='/map/export/png'>匯出 PNG</a>
+<a class='btn gray' id=exp-svg href='/map/export/svg'>SVG</a>
+<a class='btn gray' id=exp-html href='/map/export/html'>互動 HTML</a>
+<label class=mut><input type=checkbox id=exp-anon style='width:auto'> 去識別</label></span>
 <select id=hops style='display:none'><option value=1>直接關聯（1層）</option><option value=2>兩層關係（2層）</option></select></div>
 <div class=mappanel id=chips></div>
 </div>
@@ -185,6 +237,8 @@ __PHOTO_BTN____ALL_BTN__
 </div></div>
 <script>
 const ME=__ME__,N0=__NODES__,E0=__EDGES__,META=__META__;
+const CSRF='__CSRF__',MYOWNER=__OWNER__,TODAY='__TODAY__',CANWRITE=__CANWRITE__,ALLQ='__ALLQ__';
+let prodFilter='__PRODUCTQ__';
 const svg=document.getElementById('svg');
 let MOBILE=false, VW=1000, VH=700, TOPRES=0;
 // 滿版：虛擬座標長寬比跟隨畫布實際尺寸，viewBox 與容器同比例不變形
@@ -294,6 +348,9 @@ function collide(ns,pinned,rounds){
 function visibleGraph(){
   let ns=[ME].concat(N0.map(n=>Object.assign({},n)));
   let es=E0.filter(e=>e.kinds.some(k=>enabled[k]));
+  if(prodFilter){const keep=new Set(['__me__']);
+    ns.forEach(n=>{if((n.products||[]).includes(prodFilter))keep.add(n.id)});
+    ns=ns.filter(n=>keep.has(n.id));es=es.filter(e=>keep.has(e.a)&&keep.has(e.b))}
   if(!enabled.self){ns=ns.filter(n=>!n.me);es=es.filter(e=>e.a!=='__me__'&&e.b!=='__me__')}
   if(focusId){
     const adj={};E0.forEach(e=>{if(e.a==='__me__'||e.b==='__me__')return;
@@ -362,11 +419,20 @@ function showPop(n){
   document.getElementById('popbody').innerHTML=
    `<div style='display:flex;justify-content:space-between;align-items:start'><div><h3 style='margin:0'>${escJ(n.name)}</h3>
     <p class=mut style='margin:4px 0'>${escJ(n.company)} ${escJ(n.title)}${n.grade?' · '+escJ(n.grade)+' 級':''}</p>
-    <p style='margin:4px 0'>${escJ(n.mobile||n.phone)} ${escJ(n.email)}</p></div>
+    <p style='margin:4px 0'>${escJ(n.mobile||n.phone)} ${escJ(n.email)}</p>
+    <p style='margin:4px 0'>${(n.products||[]).map(t=>`<a class=tag style='background:#e0e7ff;color:#3730a3;text-decoration:none' href='/products?tag=${encodeURIComponent(t)}'>${escJ(t)}</a>`).join('')}</p></div>
     <button class=gray onclick='document.getElementById("pop").style.display="none"'>✕</button></div>
     <div style='display:flex;gap:12px;flex-wrap:wrap'>${ph}</div>
     <p class=mut>${rel}</p>
-    <p><a class=btn href='/c/${n.id}?owner=${n.owner}'>進詳情</a></p>`;
+    <p><a class=btn href='/c/${n.id}?owner=${n.owner}'>進詳情</a></p>
+    ${(CANWRITE&&n.owner===MYOWNER)?`<details><summary class=mut style='cursor:pointer'>✎ 記一筆</summary>
+    <form method=post action=/interaction/save>
+    <input type=hidden name=csrf value='${CSRF}'><input type=hidden name=contact_id value='${escJ(n.id)}'>
+    <input type=hidden name=date value='${TODAY}'><input type=hidden name=return_to value='/map'>
+    <div class=row><select name=type><option>拜訪</option><option>電話</option><option>郵件</option><option>展會</option><option>認識</option><option>其他</option></select>
+    <input name=content placeholder='一句話紀錄' required></div>
+    <div class=row><input name=next_step placeholder='下一步（選填）'><input type=date name=next_date></div>
+    <button>記錄</button></form></details>`:''}`;
   document.getElementById('pop').style.display='block';
 }
 // 即時力導向：拖曳時鄰近讓位＋碰撞避讓，放開後平滑穩定
@@ -478,6 +544,18 @@ document.getElementById('pgo').onclick=()=>{
   const nameOf=id=>id==='__me__'?'我':(N0.find(n=>n.id===id)||{}).name||id;
   el.textContent=path.map(nameOf).join(' → ')+'（共 '+(path.length-1)+' 步）';
 };
+const prodSel=document.getElementById('prodfilter');
+[...new Set(N0.flatMap(n=>n.products||[]))].sort().forEach(t=>{
+  const o=document.createElement('option');o.value=t;o.textContent=t;prodSel.appendChild(o)});
+if(prodFilter)prodSel.value=prodFilter;
+function updExport(){const anon=document.getElementById('exp-anon').checked;
+  ['png','svg','html'].forEach(k=>{const qs=[];
+    if(anon)qs.push('anon=1');if(prodFilter)qs.push('product='+encodeURIComponent(prodFilter));
+    if(ALLQ)qs.push('all=1');
+    document.getElementById('exp-'+k).href='/map/export/'+k+(qs.length?'?'+qs.join('&'):'')})}
+prodSel.onchange=()=>{prodFilter=prodSel.value;updExport();rebuild()};
+document.getElementById('exp-anon').onchange=updExport;updExport();
+if(!CANWRITE)document.getElementById('exportbox').style.display='none';
 setHdr();fitSize();rebuild();
 let rszT=null;
 function onResize(){clearTimeout(rszT);rszT=setTimeout(()=>{setHdr();fitSize();rebuild()},200)}
@@ -551,6 +629,9 @@ class H(BaseHTTPRequestHandler):
                 <button>寄送驗證碼</button></form><p class=mut>僅限已開通帳號；驗證碼 6 位數、10 分鐘有效。</p></div>"""))
             return self.redirect("/")
         if path == "/": return self.list_page(c, user, q)
+        if path == "/today": return self.today_page(c, user)
+        if path == "/products": return self.products_page(c, user, q)
+        if path.startswith("/map/export/"): return self.map_export(c, user, path[12:], q)
         if path == "/new": return self.edit_page(c, user, None)
         if path.startswith("/c/"): return self.detail_page(c, user, path[3:], int(q["owner"]) if q.get("owner","").isdigit() and user["role"]=="admin" else None)
         if path.startswith("/edit/"): return self.edit_page(c, user, path[6:])
@@ -598,9 +679,15 @@ class H(BaseHTTPRequestHandler):
         for a in ("scan", "scan-status", "save", "resend", "delete", "cards", "logout"):
             h = h.replace(f"api('/{a}'", f"api('/scan-api/{a}'").replace(f'api("/{a}"', f'api("/scan-api/{a}"')
         h = h.replace("fetch('/me'", "fetch('/scan-api/me'")
-        bar = ('<p style="background:#14532d;color:#fff;padding:10px 14px;margin:-8px -8px 12px">'
-               '<b>人脈管理器</b>　<a style="color:#fff" href="/">聯絡人</a>　<a style="color:#fff" href="/map">地圖</a>　'
-               '<a style="color:#fff" href="/crm">CRM</a></p>')
+        nav = nav_html(user, "/scan")
+        bar = ('<style>header.cmnav{background:#14532d;color:#fff;padding:10px 14px;margin:-8px -8px 12px;'
+               'display:flex;gap:14px;align-items:center;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;'
+               'font-family:-apple-system,sans-serif}'
+               'header.cmnav a{color:#fff;text-decoration:none;white-space:nowrap;padding:4px 2px}'
+               'header.cmnav a.active{font-weight:bold;border-bottom:3px solid #fbbf24}'
+               'header.cmnav .who{margin-left:auto;color:#d1fae5;font-size:13px;white-space:nowrap}'
+               'header.cmnav button{background:#64748b;color:#fff;border:0;padding:7px 13px;border-radius:8px;cursor:pointer}'
+               '</style><header class=cmnav>' + nav + '</header>')
         h = h.replace("<body>", "<body>" + bar, 1)
         if q.get("from") == "map":
             h = h.replace("</body>", """<script>(function(){var of=window.fetch;window.fetch=function(u,o){return of(u,o).then(function(r){
@@ -623,34 +710,83 @@ class H(BaseHTTPRequestHandler):
         c.execute("INSERT INTO sessions VALUES(?,?,?,?)", (sha(tok), uid, time.time() + 30 * 86400, csrf))
         em = c.execute("SELECT email FROM users WHERE id=?", (uid,)).fetchone()["email"]
         audit(c, em, "login", how); c.commit()
-        return self.redirect("/", {"Set-Cookie": f"session={tok}; Path=/; Max-Age={30*86400}; HttpOnly; Secure; SameSite=Lax"})
+        return self.redirect("/today", {"Set-Cookie": f"session={tok}; Path=/; Max-Age={30*86400}; HttpOnly; Secure; SameSite=Lax"})
+
+    def quick_form(self, user, cid, return_to="/"):
+        if user["role"] == "viewer": return ""
+        return f"""<details style='margin-top:4px'><summary class=mut style='cursor:pointer'>✎ 記一筆</summary>
+        <form method=post action=/interaction/save style='min-width:260px'>
+        <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=contact_id value="{esc(cid)}">
+        <input type=hidden name=date value="{now().strftime('%Y-%m-%d')}"><input type=hidden name=return_to value="{esc(return_to)}">
+        <div class=row><select name=type>{''.join(f'<option>{t}</option>' for t in ITYPES)}</select>
+        <input name=content placeholder="一句話紀錄" required></div>
+        <div class=row><input name=next_step placeholder="下一步（選填）"><input type=date name=next_date></div>
+        <button>記錄</button></form></details>"""
 
     def list_page(self, c, user, q):
         rows = [contact_dict(r) for r in c.execute("SELECT * FROM contacts WHERE owner_id=? AND deleted_at IS NULL ORDER BY company,name", (user["id"],))]
-        kw = q.get("q", "").strip().lower(); cat = q.get("category", ""); ind = q.get("industry", ""); grd = q.get("grade", "")
+        kw = q.get("q", "").strip().lower(); cat = q.get("category", ""); ind = q.get("industry", ""); grd = q.get("grade", ""); prod = q.get("product", "")
         def hit(d):
             if cat and d["category"] != cat: return False
             if ind and d["industry"] != ind: return False
             if grd == "none" and d.get("grade", ""): return False
             if grd and grd != "none" and d.get("grade", "") != grd: return False
+            if prod and prod not in d["products"]: return False
             if not kw: return True
-            blob = " ".join(str(d.get(f, "")) for f in FIELDS) + " " + " ".join(d["labels"])
+            blob = " ".join(str(d.get(f, "")) for f in FIELDS) + " " + " ".join(d["labels"]) + " " + " ".join(d["products"])
             return kw in blob.lower()
         rows = [d for d in rows if hit(d)]
         groups = {}
         for d in rows: groups.setdefault(d["company"] or "（無公司）", []).append(d)
         cats = ["客戶","供應商","合作夥伴","同業","其他"]; inds = ["塑膠","化工","機械","電子","貿易","其他"]
-        body = f"""<div class=card><form method=get><div class=row>
+        tags = product_tags(c, user["id"])
+        tag_opts = "".join(f'<option {"selected" if prod==t else ""} value="{esc(t)}">{esc(t)}（{n}）</option>' for t, n in sorted(tags.items()))
+        msg = f"<div class=card style='background:#dcfce7'>{esc(q['msg'])}</div>" if q.get("msg") else ""
+        body = msg + f"""<div class=card><form method=get><div class=row>
         <input name=q placeholder="搜尋姓名/公司/標籤…" value="{esc(q.get('q',''))}">
         <select name=category><option value="">全部分類</option>{''.join(f'<option {"selected" if cat==x else ""}>{x}</option>' for x in cats)}</select>
         <select name=industry><option value="">全部產業</option>{''.join(f'<option {"selected" if ind==x else ""}>{x}</option>' for x in inds)}</select>
         <select name=grade><option value="">全部分級</option>{''.join(f'<option {"selected" if grd==x else ""} value={x}>{x} 級</option>' for x in GRADES)}<option {"selected" if grd=="none" else ""} value=none>未分級</option></select>
+        <select name=product><option value="">全部產品</option>{tag_opts}</select>
         </div><button>搜尋</button> <span class=mut>共 {len(rows)} 筆</span></form></div>"""
+        if user["role"] != "viewer":
+            body += f"""<div class=card><b>批次分級</b>
+            <label style='margin-left:10px'><input type=checkbox id=selall style='width:auto'> 全選（目前清單 {len(rows)} 筆）</label>
+            <span class=mut id=selcount>已選 0 筆</span>
+            <form method=post action=/batch-grade id=batchform style='display:inline-flex;gap:6px;align-items:center;margin-left:10px'>
+            <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=ids id=batchids>
+            <select name=grade style='width:auto;margin:0'><option value=A>指定 A 級</option><option value=B>指定 B 級</option>
+            <option value=C>指定 C 級</option><option value=clear>清除分級</option></select>
+            <button>套用批次分級</button></form>
+            <script>
+            const boxes=()=>[...document.querySelectorAll('.selbox')];
+            function upd(){{const n=boxes().filter(b=>b.checked).length;
+              document.getElementById('selcount').textContent='已選 '+n+' 筆';
+              document.getElementById('batchids').value=boxes().filter(b=>b.checked).map(b=>b.value).join(',')}}
+            document.addEventListener('change',e=>{{
+              if(e.target.id==='selall')boxes().forEach(b=>b.checked=e.target.checked);
+              if(e.target.classList&&e.target.classList.contains('selco'))
+                boxes().filter(b=>b.dataset.company===e.target.dataset.company).forEach(b=>b.checked=e.target.checked);
+              upd()}});
+            document.getElementById('batchform').addEventListener('submit',e=>{{upd();
+              const n=boxes().filter(b=>b.checked).length;
+              if(!n){{e.preventDefault();alert('請先勾選聯絡人');return}}
+              if(!confirm('確定將 '+n+' 筆套用所選分級？'))e.preventDefault()}});
+            </script></div>"""
         for comp, ds in groups.items():
-            body += f"<div class=card><h3>{esc(comp)} <span class=mut>{len(ds)}</span></h3><table>"
+            co_box = (f"<label class=mut style='font-weight:normal'><input type=checkbox class=selco data-company=\"{esc(comp)}\" style='width:auto'> 選此公司</label>"
+                      if user["role"] != "viewer" else "")
+            body += f"<div class=card><h3>{esc(comp)} <span class=mut>{len(ds)}</span> {co_box}</h3><table>"
             for d in ds:
                 thumb = f"<img src='/photo/{user['id']}/{d['id']}/front' style='width:64px;border-radius:6px'>" if has_photo(user["id"], d["id"], "front") else ""
-                body += f"<tr><td style='width:72px'>{thumb}</td><td><a href='/c/{d['id']}'><b>{esc(d['name'])}</b></a> {grade_badge(d.get('grade',''))} {esc(d['name_alt'])}<br><span class=mut>{esc(d['title'])} {esc(d['department'])}</span><br>{''.join(f'<span class=tag>{esc(t)}</span>' for t in d['labels'])}</td><td>{esc(d['mobile'] or d['phone'])}<br><span class=mut>{esc(d['email'])}</span></td></tr>"
+                sel = (f"<input type=checkbox class=selbox value=\"{esc(d['id'])}\" data-company=\"{esc(comp)}\" style='width:auto'>"
+                       if user["role"] != "viewer" else "")
+                body += (f"<tr><td style='width:28px'>{sel}</td><td style='width:72px'>{thumb}</td>"
+                         f"<td><a href='/c/{d['id']}'><b>{esc(d['name'])}</b></a> {grade_badge(d.get('grade',''))} {esc(d['name_alt'])}<br>"
+                         f"<span class=mut>{esc(d['title'])} {esc(d['department'])}</span><br>"
+                         f"{''.join(f'<span class=tag>{esc(t)}</span>' for t in d['labels'])}{product_badges(d['products'])}"
+                         f"{self.quick_form(user, d['id'], '/')}</td>"
+                         f"<td>{esc(d['mobile'] or d['phone'])}<br><span class=mut>{esc(d['email'])}</span></td></tr>")
             body += "</table></div>"
         if user["role"] != "viewer":
             body += """<div class=card><a class=btn href=/new>＋ 新增聯絡人</a>
@@ -688,7 +824,7 @@ class H(BaseHTTPRequestHandler):
             if o: link_html += f"<li><a href='/c/{other}'>{esc(o['name'])}</a>（{esc(L['type'])}）{esc(L['note'])}</li>"
         edit = f"<a class=btn href='/edit/{cid}'>✎ 編輯</a>" if user["role"] != "viewer" and owner == user["id"] else ""
         body = f"""<div class=card><h2 style='display:inline'>{esc(d['name'])}</h2> {edit}
-        <p>{esc(d['company'])} {esc(d['title'])} {grade_badge(d.get('grade',''))}</p>{''.join(f'<span class=tag>{esc(t)}</span>' for t in d['labels'])}
+        <p>{esc(d['company'])} {esc(d['title'])} {grade_badge(d.get('grade',''))}</p>{''.join(f'<span class=tag>{esc(t)}</span>' for t in d['labels'])}{product_badges(d['products'])}
         <table>{rows}</table>{('<h3>關聯</h3><ul>'+link_html+'</ul>') if link_html else ''}</div>
         <div class=card>{photos or '<p class=mut>無照片</p>'}</div>
         <div id=zoom onclick='this.style.display="none"'><img id=zimg></div>
@@ -735,11 +871,11 @@ class H(BaseHTTPRequestHandler):
                 <input type=hidden name=contact_id value="{esc(cid)}"><button class=red>刪除互動</button></form></details>"""
             tl += "</div>"
         body += tl + "</div>"
-        self.send_html(page(d["name"], body, user))
+        self.send_html(page(d["name"], body, user, active="/"))
 
     def edit_page(self, c, user, cid):
         if user["role"] == "viewer": return self.send_html(page("權限", "<div class=card>唯讀者不可修改。</div>", user), 403)
-        d = {f: "" for f in FIELDS}; d["labels"] = []
+        d = {f: "" for f in FIELDS}; d["labels"] = []; d["products"] = []
         if cid:
             r = c.execute("SELECT * FROM contacts WHERE owner_id=? AND id=?", (user["id"], cid)).fetchone()
             if not r: return self.send_html("404", 404)
@@ -759,6 +895,8 @@ class H(BaseHTTPRequestHandler):
         <form method=post action=/save enctype='multipart/form-data'>
         <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=id value="{esc(cid or '')}">
         {inputs}<label>標籤（逗號分隔）</label><input name=labels value="{esc(','.join(d['labels']))}">
+        <label>產品興趣標籤</label><div class=row>{''.join(f"<label style='flex:none'><input type=checkbox name=prod{i} value='{esc(t)}' style='width:auto' {'checked' if t in d['products'] else ''}> {esc(t)}</label>" for i,t in enumerate(PRODUCT_PRESETS))}</div>
+        <input name=products_custom placeholder="自訂產品標籤（逗號分隔）" value="{esc(','.join(t for t in d['products'] if t not in PRODUCT_PRESETS))}">
         <label>正面照片（JPEG，上限 8MB）</label><input type=file name=photo_front accept=image/jpeg>
         <label>背面照片</label><input type=file name=photo_back accept=image/jpeg>
         <button>儲存</button></form>
@@ -777,14 +915,105 @@ class H(BaseHTTPRequestHandler):
             body += "</td></tr>"
         self.send_html(page("回收站", body + "</table></div>", user))
 
-    def map_page(self, c, user, q):
+    def today_page(self, c, user):
+        today = now().date()
+        rows = [contact_dict(r) for r in c.execute(
+            "SELECT * FROM contacts WHERE owner_id=? AND deleted_at IS NULL ORDER BY company,name", (user["id"],))]
+        due, overdue, bdays = [], [], []
+        for d in rows:
+            nd = parse_date(d.get("next_contact"))
+            if nd and nd == today: due.append(d)
+            elif nd and nd < today: overdue.append((d, (today - nd).days))
+            if d.get("birthday") and len(d["birthday"]) >= 10:
+                try:
+                    bd = datetime.strptime(f"{today.year}-{d['birthday'][5:10]}", "%Y-%m-%d").date()
+                    if bd < today: bd = datetime.strptime(f"{today.year+1}-{d['birthday'][5:10]}", "%Y-%m-%d").date()
+                    dd = (bd - today).days
+                    if dd <= 7: bdays.append((d, dd, bd))
+                except Exception: pass
+        overdue.sort(key=lambda x: -x[1]); bdays.sort(key=lambda x: x[1])
+        stale = self.stale_items(c, user, today)
+        recent = c.execute("""SELECT i.*,ct.name,ct.company FROM interactions i JOIN contacts ct
+            ON ct.owner_id=i.owner_id AND ct.id=i.contact_id
+            WHERE i.owner_id=? AND i.deleted_at IS NULL ORDER BY i.date DESC,i.id DESC LIMIT 10""",
+            (user["id"],)).fetchall()
+        total_todo = len(due) + len(overdue) + len(stale) + len(bdays)
+        def row(d, why):
+            return (f"<tr><td><a href='/c/{d['id']}'><b>{esc(d['name'])}</b></a> {grade_badge(d.get('grade',''))}<br>"
+                    f"<span class=mut>{esc(d['company'])} {esc(d['title'])}</span>{product_badges(d['products'])}"
+                    f"{self.quick_form(user, d['id'], '/today')}</td><td>{esc(why)}</td>"
+                    f"<td class=mut>{esc(d.get('tracking_note') or '')}<br>{esc(d.get('next_contact') or '')}</td></tr>")
+        body = f"""<div class=card><h2>今日待辦 <span class=mut>{today.strftime('%Y-%m-%d')}</span></h2>
+        <div class=row style='text-align:center'>
+        <div><div style='font-size:28px;font-weight:bold;color:#ea580c'>{len(due)}</div><div class=mut>今日到期</div></div>
+        <div><div style='font-size:28px;font-weight:bold;color:#dc2626'>{len(overdue)}</div><div class=mut>逾期</div></div>
+        <div><div style='font-size:28px;font-weight:bold;color:#b91c1c'>{len(stale)}</div><div class=mut>久未聯絡警示</div></div>
+        <div><div style='font-size:28px;font-weight:bold;color:#7c3aed'>{len(bdays)}</div><div class=mut>生日（7 天內）</div></div>
+        </div></div>"""
+        if total_todo == 0:
+            body += "<div class=card><p>🎉 今日無待辦事項。</p><p class=mut>沒有到期、逾期、久未聯絡或近期生日。<a href='/'>查看全部聯絡人</a></p></div>"
+        if due:
+            body += "<div class=card><h3>📌 今日到期（%d）</h3><table>%s</table></div>" % (
+                len(due), "".join(row(d, "今日到期") for d in due))
+        if overdue:
+            body += "<div class=card><h3>⏰ 逾期（%d）</h3><table>%s</table></div>" % (
+                len(overdue), "".join(row(d, f"逾期 {n} 天") for d, n in overdue))
+        if stale:
+            body += "<div class=card><h3>⚠️ 久未聯絡警示（%d）</h3><table>%s</table></div>" % (
+                len(stale), "".join(row(d, f"{days} 天未聯絡（門檻 {lim}）") for d, days, lim in stale))
+        if bdays:
+            body += "<div class=card><h3>🎂 生日（%d）</h3><table>%s</table></div>" % (
+                len(bdays), "".join(row(d, "今日生日" if dd == 0 else f"生日 {dd} 天後（{bd.strftime('%m-%d')}）")
+                                     for d, dd, bd in bdays))
+        body += "<div class=card><h3>最近互動</h3>"
+        body += ("<table>" + "".join(
+            f"<tr><td>{esc(r['date'])}</td><td><a href='/c/{r['contact_id']}'><b>{esc(r['name'])}</b></a><br>"
+            f"<span class=mut>{esc(r['company'])}</span></td><td><span class=tag>{esc(r['type'])}</span>{esc(r['content'])}"
+            + (f"<br><span class=mut>下一步：{esc(r['next_step'])} {esc(r['next_date'])}</span>"
+               if r["next_step"] or r["next_date"] else "") + "</td></tr>" for r in recent) + "</table>"
+            ) if recent else "<p class=mut>尚無互動紀錄。</p>"
+        body += "</div>"
+        self.send_html(page("今日待辦", body, user))
+
+    def products_page(self, c, user, q):
+        tag = q.get("tag", "").strip()
+        rows = [contact_dict(r) for r in c.execute(
+            "SELECT * FROM contacts WHERE owner_id=? AND deleted_at IS NULL ORDER BY company,name", (user["id"],))]
+        tags = product_tags(c, user["id"])
+        if tag:
+            hit = [d for d in rows if tag in d["products"]]
+            body = f"""<div class=card><h2>產品：{esc(tag)} <span class=mut>共 {len(hit)} 位客戶</span></h2>
+            <p><a href=/products>← 全部產品</a> · <a href='/?product={urllib.parse.quote(tag)}'>在聯絡人清單篩選</a>
+            · <a href='/map?product={urllib.parse.quote(tag)}'>在地圖查看</a></p>"""
+            if not hit:
+                body += "<p class=mut>尚無聯絡人標記此產品。可在聯絡人編輯頁勾選產品興趣標籤。</p>"
+            else:
+                body += "<table><tr><th>姓名</th><th>公司</th><th>分級</th><th>最後聯絡</th><th>下次聯絡</th><th>其他產品</th></tr>"
+                for d in hit:
+                    body += (f"<tr><td><a href='/c/{d['id']}'><b>{esc(d['name'])}</b></a><br><span class=mut>{esc(d['title'])}</span>"
+                             f"{self.quick_form(user, d['id'], '/products?tag=' + urllib.parse.quote(tag))}</td>"
+                             f"<td>{esc(d['company'])}</td><td>{grade_badge(d.get('grade','')) or '未分級'}</td>"
+                             f"<td>{esc(d.get('last_contact') or '')}</td><td>{esc(d.get('next_contact') or '')}</td>"
+                             f"<td>{product_badges([t for t in d['products'] if t != tag])}</td></tr>")
+                body += "</table>"
+            body += "</div>"
+            return self.send_html(page(f"產品 {tag}", body, user))
+        all_tags = list(PRODUCT_PRESETS) + sorted(t for t in tags if t not in PRODUCT_PRESETS)
+        body = "<div class=card><h2>產品興趣標籤</h2><p class=mut>點產品反查客戶清單；在聯絡人編輯頁可勾選預設標籤或自訂。</p><div class=row>"
+        for t in all_tags:
+            body += (f"<a class=card style='text-decoration:none;color:inherit;text-align:center' "
+                     f"href='/products?tag={urllib.parse.quote(t)}'><div style='font-size:24px;font-weight:bold'>{tags.get(t, 0)}</div>"
+                     f"<div>{esc(t)}</div><div class=mut>位客戶</div></a>")
+        body += "</div></div>"
+        self.send_html(page("產品標籤", body, user))
+
+    def build_graph(self, c, user, all_pool=False):
         owner = user["id"]
-        if q.get("all") == "1" and user["role"] == "admin":
+        if all_pool and user["role"] == "admin":
             rows = [contact_dict(r) for r in c.execute("SELECT c.*,u.email owner_email FROM contacts c JOIN users u ON u.id=c.owner_id WHERE c.deleted_at IS NULL")]
             audit(c, user["email"], "cross_pool_map", "", f"{len(rows)}"); c.commit()
         else:
             rows = [contact_dict(r) for r in c.execute("SELECT * FROM contacts WHERE owner_id=? AND deleted_at IS NULL", (owner,))]
-        # Space 版 buildGraph 移植：10 種邊、權重、多理由合併一線
         KIND = {"manual": ("手動關聯", 5, "#c2410c", 0), "introducer": ("介紹人", 4, "#7c3aed", 0),
                 "company": ("同公司", 3, "#1d7a5f", 0), "occasion": ("同一認識場合", 2, "#2563eb", 0),
                 "mention": ("脈絡提及", 2, "#db2777", 0), "address": ("相同地址", 2, "#65a30d", 0),
@@ -822,8 +1051,8 @@ class H(BaseHTTPRequestHandler):
                 if norm_addr(a["address"]) and len(norm_addr(a["address"])) >= 6 and norm_addr(a["address"]) == norm_addr(b["address"]):
                     add_edge(a["id"], b["id"], "address", "相同地址")
                 da = a["email"].rsplit("@", 1)[-1].lower() if "@" in a["email"] else ""
-                db = b["email"].rsplit("@", 1)[-1].lower() if "@" in b["email"] else ""
-                if da and da == db and da not in PUB:
+                dbd = b["email"].rsplit("@", 1)[-1].lower() if "@" in b["email"] else ""
+                if da and da == dbd and da not in PUB:
                     add_edge(a["id"], b["id"], "domain", f"相同 Email 網域：{da}")
                 if b["name"] and len(b["name"]) >= 2 and b["name"] in (a["notes"] or ""):
                     add_edge(a["id"], b["id"], "mention", f"{a['name']} 備註提及 {b['name']}")
@@ -836,7 +1065,7 @@ class H(BaseHTTPRequestHandler):
                         if t["id"] != a["id"]: add_edge(a["id"], t["id"], "introducer", f"介紹人：{via}")
                 else:
                     eid = "ext:" + via
-                    externals[eid] = {"id": eid, "name": via, "company": "外部介紹人", "external": 1}
+                    externals[eid] = {"id": eid, "name": via, "company": "外部介紹人", "external": 1, "products": []}
                     add_edge(a["id"], eid, "introducer", f"介紹人：{via}（未建檔）")
             add_edge(a["id"], "__me__", "self", "連到「我」")
         for L in c.execute("SELECT * FROM links WHERE owner_id=?", (owner,)):
@@ -851,23 +1080,318 @@ class H(BaseHTTPRequestHandler):
         nodes = [{"id": d["id"], "name": d["name"], "company": d["company"], "title": d.get("title", ""),
                   "phone": d.get("phone", ""), "mobile": d.get("mobile", ""), "email": d.get("email", ""),
                   "category": d.get("category", ""), "grade": d.get("grade", ""), "next": d.get("next_contact", ""),
-                  "owner": d.get("owner_id", owner),
+                  "products": d["products"], "owner": d.get("owner_id", owner),
                   "front": has_photo(d.get("owner_id", owner), d["id"], "front"),
                   "back": has_photo(d.get("owner_id", owner), d["id"], "back")} for d in rows]
         nodes += list(externals.values())
-        me = {"id": "__me__", "name": "我", "company": user["email"], "me": 1}
+        me = {"id": "__me__", "name": "我", "company": user["email"], "me": 1, "products": []}
         meta = {k: {"label": v[0], "color": v[2]} for k, v in KIND.items()}
+        return {"rows": rows, "nodes": nodes, "edges": edges, "me": me, "meta": meta}
+
+    def map_page(self, c, user, q):
+        g = self.build_graph(c, user, q.get("all") == "1")
+        rows, nodes, edges = g["rows"], g["nodes"], g["edges"]
         tpl = MAP_TEMPLATE
-        body = (tpl.replace("__ME__", json.dumps(me, ensure_ascii=False))
+        body = (tpl.replace("__ME__", json.dumps(g["me"], ensure_ascii=False))
                    .replace("__NODES__", json.dumps(nodes, ensure_ascii=False))
                    .replace("__EDGES__", json.dumps(edges, ensure_ascii=False))
-                   .replace("__META__", json.dumps(meta, ensure_ascii=False))
+                   .replace("__META__", json.dumps(g["meta"], ensure_ascii=False))
                    .replace("__EMAIL__", esc(user["email"]))
                    .replace("__COUNT__", str(len(rows)))
                    .replace("__ECOUNT__", str(len([e for e in edges if "self" not in e["kinds"] or len(e["kinds"]) > 1])))
+                   .replace("__CSRF__", esc(user["_csrf"]))
+                   .replace("__OWNER__", str(user["id"]))
+                   .replace("__TODAY__", now().strftime("%Y-%m-%d"))
+                   .replace("__CANWRITE__", "1" if user["role"] != "viewer" else "0")
+                   .replace("__PRODUCTQ__", esc(q.get("product", "")))
+                   .replace("__ALLQ__", "1" if q.get("all") == "1" and user["role"] == "admin" else "")
                    .replace("__PHOTO_BTN__", '<a class=btn href="/scan?from=map">📷 拍照新增</a> ' if user["role"] != "viewer" else "")
                    .replace("__ALL_BTN__", '<a class=btn href="/map?all=1">全池合併地圖</a>' if user["role"] == "admin" else ""))
         self.send_html(page("人脈地圖", body, user))
+
+    def map_layout(self, nodes, edges, W=1600, H=1100):
+        import math
+        ns = [dict(n) for n in nodes]
+        deg = {n["id"]: 0 for n in ns}
+        for e in edges:
+            if e["a"] in deg: deg[e["a"]] += 1
+            if e["b"] in deg: deg[e["b"]] += 1
+        def grp(n):
+            if n.get("me"): return "__me__"
+            if n.get("external") or not n.get("company"): return n["id"]
+            v = re.sub(r"[\s\-·・,，.。()（）/／]", "", str(n["company"]).lower())
+            for suf in ("股份有限公司", "有限公司", "co.ltd", "coltd", "inc", "ltd", "corp", "company"):
+                if v.endswith(suf): v = v[:-len(suf)]
+            return v or n["id"]
+        groups = {}
+        for n in ns:
+            n["grp"] = grp(n); n["deg"] = deg[n["id"]]
+            n["r"] = 26 if n.get("me") else (18 if n.get("external") else 20 + min(deg[n["id"]], 10) * 2)
+            n["vx"] = n["vy"] = 0.0
+            groups.setdefault(n["grp"], []).append(n)
+        cx, cy = W / 2, H / 2
+        gkeys = sorted([k for k in groups if k != "__me__"], key=lambda k: -len(groups[k]))
+        for gi, k in enumerate(gkeys):
+            a = gi / max(len(gkeys), 1) * math.pi * 2 - math.pi / 2
+            ring = 0.30 if len(groups[k]) > 1 else 0.40
+            gx, gy = cx + math.cos(a) * W * ring, cy + math.sin(a) * H * ring
+            for si, n in enumerate(groups[k]):
+                if len(groups[k]) == 1: n["x"], n["y"] = gx, gy
+                else:
+                    aa = si / len(groups[k]) * math.pi * 2 - math.pi / 2
+                    rr = 80 + min(len(groups[k]), 6) * 20
+                    n["x"], n["y"] = gx + math.cos(aa) * rr, gy + math.sin(aa) * rr * 0.8
+        for n in ns:
+            if n.get("me"): n["x"], n["y"] = cx, cy
+        idx = {n["id"]: n for n in ns}
+        for it in range(280):
+            cool = 1 - it / 280
+            for i in range(len(ns)):
+                for j in range(i + 1, len(ns)):
+                    a, b = ns[i], ns[j]
+                    dx, dy = a["x"] - b["x"], a["y"] - b["y"]
+                    d2 = dx * dx + dy * dy or 1; d = math.sqrt(d2)
+                    f = min(60000 / d2, 9) * (0.75 if a["grp"] == b["grp"] else 2.3) * cool
+                    a["vx"] += dx / d * f; a["vy"] += dy / d * f
+                    b["vx"] -= dx / d * f; b["vy"] -= dy / d * f
+            for e in edges:
+                a, b = idx.get(e["a"]), idx.get(e["b"])
+                if not a or not b: continue
+                dx, dy = b["x"] - a["x"], b["y"] - a["y"]
+                d = math.sqrt(dx * dx + dy * dy) or 1
+                same = a["grp"] == b["grp"]
+                rest = 420 if (a.get("me") or b.get("me")) else (max(150, 260 - e["weight"] * 12) if same else max(280, 470 - e["weight"] * 16))
+                f = (d - rest) * (0.012 if (a.get("me") or b.get("me")) else (0.035 if same else 0.008)) * cool
+                a["vx"] += dx / d * f; a["vy"] += dy / d * f
+                b["vx"] -= dx / d * f; b["vy"] -= dy / d * f
+            for n in ns:
+                n["vx"] = (n["vx"] + (cx - n["x"]) * 0.0012 * cool) * 0.72
+                n["vy"] = (n["vy"] + (cy - n["y"]) * 0.002 * cool) * 0.72
+                n["x"] += max(-20, min(20, n["vx"])); n["y"] += max(-20, min(20, n["vy"]))
+        def eff(n): return max(n["r"] + 26, min(len(str(n.get("name") or "")), 9) * 11)
+        for _ in range(120):
+            moved = 0
+            for i in range(len(ns)):
+                for j in range(i + 1, len(ns)):
+                    a, b = ns[i], ns[j]
+                    dx, dy = b["x"] - a["x"], b["y"] - a["y"]
+                    d = math.sqrt(dx * dx + dy * dy)
+                    mn = eff(a) + eff(b) + 46 + (0 if a["grp"] == b["grp"] else 80)
+                    if d < mn:
+                        if d < 0.01: dx, dy, d = 1, 1, 1.41
+                        push = (mn - d) / 2; ux, uy = dx / d, dy / d
+                        a["x"] -= ux * push; a["y"] -= uy * push
+                        b["x"] += ux * push; b["y"] += uy * push; moved += 1
+            if not moved: break
+        if ns:
+            minx = min(n["x"] - eff(n) for n in ns); maxx = max(n["x"] + eff(n) for n in ns)
+            miny = min(n["y"] - n["r"] for n in ns); maxy = max(n["y"] + n["r"] + 44 for n in ns)
+            mg = 70
+            s = min(3, (W - 2 * mg) / max(maxx - minx, 1), (H - 2 * mg - 40) / max(maxy - miny, 1))
+            sx = max(1, min(2.0, (W - 2 * mg) / max((maxx - minx) * s, 1)))
+            ccx = (minx + maxx) / 2
+            oy = 40 + (H - 40 - (maxy - miny) * s) / 2 - miny * s
+            for n in ns:
+                n["x"] = W / 2 + (n["x"] - ccx) * s * sx
+                n["y"] = n["y"] * s + oy
+                n["x"] = max(eff(n) + 6, min(W - eff(n) - 6, n["x"]))
+                n["y"] = max(n["r"] + 46, min(H - n["r"] - 48, n["y"]))
+        return ns
+
+    def map_export_data(self, c, user, q):
+        g = self.build_graph(c, user, q.get("all") == "1")
+        nodes = [g["me"]] + g["nodes"]; edges = g["edges"]
+        prod = q.get("product", "").strip()
+        if prod:
+            keep = {"__me__"} | {n["id"] for n in nodes if prod in (n.get("products") or [])}
+            nodes = [n for n in nodes if n["id"] in keep]
+            edges = [e for e in edges if e["a"] in keep and e["b"] in keep]
+        return self.map_layout(nodes, edges), edges
+
+    def map_svg(self, nodes, edges, anon):
+        import base64
+        W, H = 1600, 1100
+        by = {n["id"]: n for n in nodes}
+        CAT = {"客戶": "#1d7a5f", "供應商": "#2563eb", "合作夥伴": "#7c3aed", "同業": "#d97706"}
+        out = [f"<svg xmlns='http://www.w3.org/2000/svg' width='{W}' height='{H}' viewBox='0 0 {W} {H}' font-family='sans-serif'>",
+               f"<rect width='{W}' height='{H}' fill='#fffdf8'/>",
+               f"<text x='24' y='36' font-size='26' font-weight='bold' fill='#1c2733'>人脈地圖{'（去識別）' if anon else ''}</text>",
+               f"<text x='24' y='62' font-size='15' fill='#64748b'>{now().strftime('%Y-%m-%d %H:%M')} · {len([n for n in nodes if not n.get('me')])} 人</text>"]
+        for e in edges:
+            a, b = by.get(e["a"]), by.get(e["b"])
+            if not a or not b: continue
+            self_only = e["kinds"] == ["self"]
+            dash = " stroke-dasharray='8 6'" if e.get("dash") else ""
+            title = "" if anon else f"<title>{esc('；'.join(e['reasons']))}</title>"
+            out.append(f"<line x1='{a['x']:.1f}' y1='{a['y']:.1f}' x2='{b['x']:.1f}' y2='{b['y']:.1f}' stroke='{e['color']}' "
+                       f"stroke-width='{1.2 if self_only else min(1.6 + 0.7 * e['weight'], 5):.1f}'{dash} opacity='{0.4 if self_only else 0.7}'>{title}</line>")
+        for i, n in enumerate(nodes):
+            x, y, r = n["x"], n["y"], n["r"]
+            if n.get("me"):
+                out.append(f"<circle cx='{x:.1f}' cy='{y:.1f}' r='{r}' fill='#d97706' stroke='#fff' stroke-width='3'/>"
+                           f"<text x='{x:.1f}' y='{y + 7:.1f}' text-anchor='middle' font-size='20' fill='#fff' font-weight='bold'>我</text>")
+                label = ""
+            elif n.get("external"):
+                out.append(f"<circle cx='{x:.1f}' cy='{y:.1f}' r='{r}' fill='#fffdf8' stroke='#7c3aed' stroke-dasharray='5 4' stroke-width='2.5'/>"
+                           f"<text x='{x:.1f}' y='{y + 6:.1f}' text-anchor='middle' font-size='15' fill='#7c3aed' font-weight='bold'>{esc('外' if anon else (n['name'] or '?')[:1])}</text>")
+                label = "外部介紹人" if anon else n["name"]
+            else:
+                ring = CAT.get(n.get("category"), "#8a948e")
+                photo = ""
+                if not anon and n.get("front"):
+                    p = photo_path(n["owner"], n["id"], "front")
+                    if os.path.exists(p):
+                        raw = open(p, "rb").read()
+                        try:
+                            from PIL import Image as _Im
+                            _im = _Im.open(io.BytesIO(raw)).convert("RGB")
+                            _im.thumbnail((240, 240))
+                            _buf = io.BytesIO(); _im.save(_buf, "JPEG", quality=80)
+                            raw = _buf.getvalue()
+                        except Exception:
+                            pass
+                        b64 = base64.b64encode(raw).decode()
+                        cid = re.sub(r"[^A-Za-z0-9_-]", "_", n["id"])
+                        photo = (f"<defs><clipPath id='cp-{cid}'><circle cx='{x:.1f}' cy='{y:.1f}' r='{r}'/></clipPath></defs>"
+                                 f"<image href='data:image/jpeg;base64,{b64}' x='{x - r * 1.5:.1f}' y='{y - r:.1f}' width='{r * 3:.1f}' height='{r * 2:.1f}' "
+                                 f"preserveAspectRatio='xMidYMid slice' clip-path='url(#cp-{cid})'/>")
+                if photo:
+                    out.append(photo + f"<circle cx='{x:.1f}' cy='{y:.1f}' r='{r}' fill='none' stroke='{ring}' stroke-width='3.5'/>")
+                else:
+                    initial = "?" if anon else (n["name"] or "?")[:1]
+                    out.append(f"<circle cx='{x:.1f}' cy='{y:.1f}' r='{r}' fill='{ring}' stroke='#fff' stroke-width='2'/>"
+                               f"<text x='{x:.1f}' y='{y + 6:.1f}' text-anchor='middle' font-size='16' fill='#fff' font-weight='bold'>{esc(initial)}</text>")
+                label = (n.get("company") or f"聯絡人{i}") if anon else (n["name"] + (f" [{n['grade']}]" if n.get("grade") else ""))
+            if label:
+                out.append(f"<text x='{x:.1f}' y='{y + r + 20:.1f}' text-anchor='middle' font-size='16' fill='#1c2733' "
+                           f"style='paint-order:stroke;stroke:#fffdf8;stroke-width:4'>{esc(str(label)[:14])}</text>")
+            prods = n.get("products") or []
+            if prods and not n.get("me"):
+                out.append(f"<text x='{x:.1f}' y='{y + r + 39:.1f}' text-anchor='middle' font-size='12' fill='#3730a3' "
+                           f"style='paint-order:stroke;stroke:#fffdf8;stroke-width:3'>{esc('、'.join(prods)[:26])}</text>")
+        out.append("</svg>")
+        return "".join(out)
+
+    def map_png(self, nodes, edges, anon):
+        from PIL import Image, ImageDraw, ImageFont
+        W, H, S = 2000, 1375, 1.25
+        img = Image.new("RGB", (W, H), (255, 253, 248))
+        dr = ImageDraw.Draw(img, "RGBA")
+        font_paths = ["/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+                      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+        def font(sz):
+            for fp in font_paths:
+                if os.path.exists(fp):
+                    try: return ImageFont.truetype(fp, int(sz * S))
+                    except Exception: pass
+            return ImageFont.load_default()
+        def xy(n): return n["x"] * S, n["y"] * S
+        def hexrgb(h):
+            h = h.lstrip("#"); return tuple(int(h[i:i+2], 16) for i in (0, 2, 4))
+        dr.text((30, 22), "人脈地圖" + ("（去識別）" if anon else ""), fill=(28, 39, 51), font=font(26))
+        dr.text((30, 66), f"{now().strftime('%Y-%m-%d %H:%M')} · {len([n for n in nodes if not n.get('me')])} 人",
+                fill=(100, 116, 139), font=font(15))
+        by = {n["id"]: n for n in nodes}
+        for e in edges:
+            a, b = by.get(e["a"]), by.get(e["b"])
+            if not a or not b: continue
+            self_only = e["kinds"] == ["self"]
+            col = hexrgb(e["color"]) + (110 if self_only else 180,)
+            wdt = max(1, int((1.2 if self_only else min(1.6 + 0.7 * e["weight"], 5)) * S))
+            if e.get("dash"):
+                import math
+                x1, y1 = xy(a); x2, y2 = xy(b)
+                dist = math.hypot(x2 - x1, y2 - y1) or 1
+                steps = int(dist // 16)
+                for k in range(steps + 1):
+                    if k % 2: continue
+                    t1, t2 = k * 16 / dist, min((k + 1) * 16, dist) / dist
+                    dr.line([x1 + (x2 - x1) * t1, y1 + (y2 - y1) * t1,
+                             x1 + (x2 - x1) * t2, y1 + (y2 - y1) * t2], fill=col, width=wdt)
+            else:
+                dr.line([xy(a), xy(b)], fill=col, width=wdt)
+        CAT = {"客戶": "#1d7a5f", "供應商": "#2563eb", "合作夥伴": "#7c3aed", "同業": "#d97706"}
+        for i, n in enumerate(nodes):
+            x, y = xy(n); r = n["r"] * S
+            if n.get("me"):
+                dr.ellipse([x - r, y - r, x + r, y + r], fill=(217, 119, 6), outline=(255, 255, 255), width=4)
+                dr.text((x, y), "我", fill=(255, 255, 255), font=font(20), anchor="mm")
+                label = ""
+            elif n.get("external"):
+                dr.ellipse([x - r, y - r, x + r, y + r], fill=(255, 253, 248), outline=(124, 58, 237), width=3)
+                dr.text((x, y), "外" if anon else (n["name"] or "?")[:1], fill=(124, 58, 237), font=font(15), anchor="mm")
+                label = "外部介紹人" if anon else n["name"]
+            else:
+                ring = hexrgb(CAT.get(n.get("category"), "#8a948e"))
+                pasted = False
+                if not anon and n.get("front"):
+                    p = photo_path(n["owner"], n["id"], "front")
+                    if os.path.exists(p):
+                        try:
+                            ph = Image.open(p).convert("RGB")
+                            side = min(ph.size)
+                            ph = ph.crop(((ph.width - side) // 2, (ph.height - side) // 2,
+                                          (ph.width + side) // 2, (ph.height + side) // 2))
+                            d = int(r * 2)
+                            ph = ph.resize((d, d))
+                            mask = Image.new("L", (d, d), 0)
+                            ImageDraw.Draw(mask).ellipse([0, 0, d, d], fill=255)
+                            img.paste(ph, (int(x - r), int(y - r)), mask)
+                            pasted = True
+                        except Exception:
+                            pasted = False
+                if pasted:
+                    dr.ellipse([x - r, y - r, x + r, y + r], outline=ring, width=4)
+                else:
+                    dr.ellipse([x - r, y - r, x + r, y + r], fill=ring, outline=(255, 255, 255), width=3)
+                    dr.text((x, y), "?" if anon else (n["name"] or "?")[:1],
+                            fill=(255, 255, 255), font=font(16), anchor="mm")
+                label = (n.get("company") or f"聯絡人{i}") if anon else (n["name"] + (f" [{n['grade']}]" if n.get("grade") else ""))
+            if label:
+                dr.text((x, y + r + 14 * S), str(label)[:14], fill=(28, 39, 51), font=font(16),
+                        anchor="mm", stroke_width=3, stroke_fill=(255, 253, 248))
+            prods = n.get("products") or []
+            if prods and not n.get("me"):
+                dr.text((x, y + r + 34 * S), "、".join(prods)[:26], fill=(55, 48, 163), font=font(12),
+                        anchor="mm", stroke_width=3, stroke_fill=(255, 253, 248))
+        buf = io.BytesIO(); img.save(buf, "PNG")
+        return buf.getvalue()
+
+    def map_export(self, c, user, kind, q):
+        if user["role"] == "viewer":
+            return self.send_html(page("權限", "<div class=card>唯讀者不可匯出地圖。</div>", user), 403)
+        if kind not in ("png", "svg", "html"):
+            return self.send_html("404", 404)
+        anon = q.get("anon") == "1"
+        nodes, edges = self.map_export_data(c, user, q)
+        audit(c, user["email"], "map_export", kind,
+              f"anon={int(anon)} product={q.get('product','')} nodes={len(nodes)}"); c.commit()
+        stamp = now().strftime("%Y%m%d-%H%M")
+        fname = f"人脈地圖-{stamp}{'-去識別' if anon else ''}.{kind}"
+        if kind == "png":
+            try:
+                return self.send_bytes(self.map_png(nodes, edges, anon), "image/png", fname)
+            except ImportError:
+                return self.send_html(page("錯誤", "<div class=card>PNG 匯出需要 Pillow，主機未安裝。</div>", user), 500)
+        svg = self.map_svg(nodes, edges, anon)
+        if kind == "svg":
+            return self.send_bytes(svg.encode(), "image/svg+xml; charset=utf-8", fname)
+        inline = svg.replace(" xmlns='http://www.w3.org/2000/svg'", "")
+        doc = ("<!doctype html><html lang=zh-Hant><head><meta charset=utf-8>"
+               "<meta name=viewport content='width=device-width,initial-scale=1'>"
+               f"<title>人脈地圖{'（去識別）' if anon else ''}</title>"
+               "<style>body{margin:0;font-family:sans-serif;background:#fffdf8}"
+               "#bar{padding:8px 12px;background:#14532d;color:#fff}"
+               "button{padding:6px 12px;border:0;border-radius:6px;cursor:pointer}"
+               "#wrap{overflow:auto}#stage{transform-origin:0 0}svg{display:block;max-width:none}</style></head><body>"
+               "<div id=bar><b>人脈地圖</b> <button onclick='zoom(1.25)'>＋ 放大</button> "
+               "<button onclick='zoom(0.8)'>－ 縮小</button> <button onclick='zoom(0)'>重設</button> "
+               f"<span>{now().strftime('%Y-%m-%d %H:%M')} · 離線互動版（零外部參照）</span></div>"
+               f"<div id=wrap><div id=stage>{inline}</div></div>"
+               "<script>let s=1;function zoom(f){s=f?s*f:1;"
+               "document.getElementById('stage').style.transform='scale('+s+')'}</script>"
+               "</body></html>")
+        return self.send_bytes(doc.encode(), "text/html; charset=utf-8", fname)
 
     def stale_items(self, c, user, today=None):
         today = today or now().date(); th = crm_thresholds(c); out = []
@@ -1008,6 +1532,7 @@ class H(BaseHTTPRequestHandler):
         note = d["notes"]
         if d["name_alt"]: note += f"\n{d['name_alt_lang']}姓名：{d['name_alt']}"
         if d["address_alt"]: note += f"\n{d['address_alt_lang']}地址：{d['address_alt']}"
+        if d.get("products"): note += "\n產品興趣：" + "、".join(d["products"])
         if note.strip(): lines.append("NOTE:" + note.replace("\n", "\\n"))
         lines.append("END:VCARD")
         return "\r\n".join(lines) + "\r\n"
@@ -1022,8 +1547,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_bytes("".join(self.vcard(d) for d in rows).encode(), "text/vcard; charset=utf-8", f"contacts-{stamp}.vcf")
         if kind == "csv":
             buf = io.StringIO(); w = csv.writer(buf)
-            w.writerow([LABELS[f] for f in FIELDS] + ["標籤"])
-            for d in rows: w.writerow([d.get(f, "") for f in FIELDS] + [",".join(d["labels"])])
+            w.writerow([LABELS[f] for f in FIELDS] + ["標籤", "產品標籤"])
+            for d in rows: w.writerow([d.get(f, "") for f in FIELDS] + [",".join(d["labels"]), ",".join(d["products"])])
             return self.send_bytes(("﻿" + buf.getvalue()).encode(), "text/csv; charset=utf-8", f"contacts-{stamp}.csv")
         if kind == "json":
             links = [dict(r) for r in c.execute("SELECT * FROM links WHERE owner_id=?", (user["id"],))]
@@ -1071,6 +1596,23 @@ class H(BaseHTTPRequestHandler):
             return self.redirect("/", {"Set-Cookie": "session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"})
         if user["role"] == "viewer" and path not in ("/crm/bind-code",):
             return self.send_html(page("權限", "<div class=card>唯讀者不可修改。</div>", user), 403)
+        if path == "/batch-grade":
+            grade = str(f.get("grade", ""))
+            if grade not in GRADES + ["clear"]:
+                return self.send_html(page("錯誤", "<div class=card>分級值不正確</div>", user), 400)
+            ids = [x.strip() for x in str(f.get("ids", "")).split(",") if x.strip()][:500]
+            if not ids:
+                return self.send_html(page("錯誤", "<div class=card>未勾選任何聯絡人</div>", user), 400)
+            new_grade = "" if grade == "clear" else grade
+            done = []
+            for cid in ids:
+                cur = c.execute("UPDATE contacts SET grade=?,updated=? WHERE owner_id=? AND id=? AND deleted_at IS NULL",
+                                (new_grade, ts(), user["id"], cid))
+                if cur.rowcount: done.append(cid)
+            audit(c, user["email"], "batch_grade", new_grade or "clear",
+                  f"count={len(done)} ids={','.join(done)}"); c.commit()
+            label = f"{new_grade} 級" if new_grade else "清除分級"
+            return self.redirect("/?msg=" + urllib.parse.quote(f"批次分級完成：{len(done)} 筆已套用「{label}」"))
         if path == "/delete":
             c.execute("UPDATE contacts SET deleted_at=? WHERE owner_id=? AND id=?", (ts(), user["id"], f["id"]))
             audit(c, user["email"], "soft_delete", f["id"]); c.commit(); return self.redirect("/")
@@ -1130,7 +1672,11 @@ class H(BaseHTTPRequestHandler):
         else:
             iid = add_interaction(c, user["id"], cid, itype, date, content, nxt_step, nxt_date)
             audit(c, user["email"], "interaction_add", cid, str(iid))
-        c.commit(); return self.redirect(f"/c/{cid}")
+        c.commit()
+        back = str(f.get("return_to", ""))
+        if back in ("/", "/today", "/map", "/crm") or back.startswith("/products?tag="):
+            return self.redirect(back)
+        return self.redirect(f"/c/{cid}")
 
     def admin_post(self, c, user, path, f):
         if path == "/admin/crm-settings":
@@ -1158,8 +1704,9 @@ class H(BaseHTTPRequestHandler):
             r = c.execute("SELECT * FROM contacts WHERE owner_id=? AND id=?", (int(f["owner"]), f["id"])).fetchone()
             if not r: return self.send_html("404", 404)
             d = contact_dict(r); nid = secrets.token_hex(4)
-            cols = ["id", "owner_id"] + FIELDS + ["labels", "source", "created", "updated"]
+            cols = ["id", "owner_id"] + FIELDS + ["labels", "products", "source", "created", "updated"]
             vals = [nid, user["id"]] + [d.get(x, "") for x in FIELDS] + [json.dumps(d["labels"], ensure_ascii=False),
+                    json.dumps(d["products"], ensure_ascii=False),
                     f"copy-from:{d['owner_id']}/{d['id']}", ts(), ts()]
             c.execute(f"INSERT INTO contacts({','.join(cols)}) VALUES({','.join('?'*len(cols))})", vals)
             for side in ("front", "back"):
@@ -1228,8 +1775,9 @@ class H(BaseHTTPRequestHandler):
             n = 0
             for d in payload.get("contacts", []):
                 cid = str(d.get("id") or secrets.token_hex(4))
-                cols = ["id", "owner_id"] + FIELDS + ["labels", "source", "created", "updated"]
-                vals = [cid, user["id"]] + [str(d.get(x, "") or "") for x in FIELDS] + [json.dumps(d.get("labels", []), ensure_ascii=False), "json-import", ts(), ts()]
+                cols = ["id", "owner_id"] + FIELDS + ["labels", "products", "source", "created", "updated"]
+                vals = [cid, user["id"]] + [str(d.get(x, "") or "") for x in FIELDS] + [json.dumps(parse_list(d.get("labels")), ensure_ascii=False),
+                        json.dumps(clean_products(parse_list(d.get("products"))), ensure_ascii=False), "json-import", ts(), ts()]
                 c.execute(f"INSERT OR IGNORE INTO contacts({','.join(cols)}) VALUES({','.join('?'*len(cols))})", vals); n += 1
             audit(c, user["email"], "import_json", "", str(n)); c.commit()
             return self.send_html(page("匯入", f"<div class=card>已處理 {n} 筆（既有 id 不覆蓋）。</div>", user))
@@ -1239,15 +1787,19 @@ class H(BaseHTTPRequestHandler):
         if vals.get("grade") not in GRADES: vals["grade"] = ""
         if not vals["name"]: return self.send_html(page("錯誤", "<div class=card>姓名必填</div>", user), 400)
         labels = [x.strip() for x in re.split(r"[,，、;；]", fields.get("labels", "")) if x.strip()][:30]
+        products = clean_products([fields[f"prod{i}"] for i in range(len(PRODUCT_PRESETS)) if fields.get(f"prod{i}")]
+                                  + [x for x in re.split(r"[,，、;；]", fields.get("products_custom", "")) if x.strip()])
         exists = c.execute("SELECT 1 FROM contacts WHERE owner_id=? AND id=?", (user["id"], cid)).fetchone()
         if exists:
-            c.execute(f"UPDATE contacts SET {','.join(f+'=?' for f in FIELDS)},labels=?,updated=? WHERE owner_id=? AND id=?",
-                      [vals[f] for f in FIELDS] + [json.dumps(labels, ensure_ascii=False), ts(), user["id"], cid])
+            c.execute(f"UPDATE contacts SET {','.join(f+'=?' for f in FIELDS)},labels=?,products=?,updated=? WHERE owner_id=? AND id=?",
+                      [vals[f] for f in FIELDS] + [json.dumps(labels, ensure_ascii=False),
+                       json.dumps(products, ensure_ascii=False), ts(), user["id"], cid])
             audit(c, user["email"], "update", cid)
         else:
-            cols = ["id", "owner_id"] + FIELDS + ["labels", "source", "created", "updated"]
+            cols = ["id", "owner_id"] + FIELDS + ["labels", "products", "source", "created", "updated"]
             c.execute(f"INSERT INTO contacts({','.join(cols)}) VALUES({','.join('?'*len(cols))})",
-                      [cid, user["id"]] + [vals[f] for f in FIELDS] + [json.dumps(labels, ensure_ascii=False), "manual", ts(), ts()])
+                      [cid, user["id"]] + [vals[f] for f in FIELDS] + [json.dumps(labels, ensure_ascii=False),
+                       json.dumps(products, ensure_ascii=False), "manual", ts(), ts()])
             audit(c, user["email"], "create", cid)
             add_interaction(c, user["id"], cid, "認識", now().strftime("%Y-%m-%d"),
                             f"認識於 {vals['met_at']}" if vals.get("met_at") else "名片建檔")
@@ -1280,9 +1832,11 @@ class H(BaseHTTPRequestHandler):
             for keep in ("grade", "birthday", "last_contact", "tracking_status", "tracking_note", "next_contact"):
                 if not vals.get(keep): vals[keep] = existed[keep] or ""
         if vals.get("grade") not in GRADES: vals["grade"] = vals.get("grade") if vals.get("grade") in GRADES else (existed["grade"] if existed else "")
-        cols = ["id", "owner_id"] + FIELDS + ["labels", "source", "created", "updated"]
+        keep_products = parse_list(existed["products"]) if existed else clean_products(parse_list(d.get("products")))
+        cols = ["id", "owner_id"] + FIELDS + ["labels", "products", "source", "created", "updated"]
         c.execute(f"INSERT OR REPLACE INTO contacts({','.join(cols)}) VALUES({','.join('?'*len(cols))})",
-                  [cid, u["id"]] + [vals[x] for x in FIELDS] + [json.dumps(d.get("labels", []), ensure_ascii=False), "scanner-ingest",
+                  [cid, u["id"]] + [vals[x] for x in FIELDS] + [json.dumps(parse_list(d.get("labels")), ensure_ascii=False),
+                   json.dumps(keep_products, ensure_ascii=False), "scanner-ingest",
                    existed["created"] if existed else ts(), ts()])
         if not c.execute("SELECT 1 FROM interactions WHERE owner_id=? AND contact_id=?", (u["id"], cid)).fetchone():
             add_interaction(c, u["id"], cid, "認識", now().strftime("%Y-%m-%d"),
