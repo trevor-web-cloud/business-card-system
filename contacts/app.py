@@ -155,26 +155,60 @@ const CAT={'客戶':'#1d7a5f','供應商':'#2563eb','合作夥伴':'#7c3aed','�
 const enabled={};Object.keys(META).forEach(k=>enabled[k]=(k!=='industry'));
 let showLabels=true, focusId='', hops=1, selected=null;
 let scale=1,ox=0,oy=0, nodes=[], edges=[], by={};
-// Space layoutGraph 移植：確定性力導向（種子圓環依 degree、斥力/彈簧/向心、固定迭代、塞框）
+// 群組鍵：同公司（正規化剝後綴）為一簇；「我」/外部介紹人/無公司各自成簇
+function grpKey(n){
+  if(n.me)return '__me__';
+  if(n.external||!n.company)return n.id;
+  let v=String(n.company).toLowerCase().replace(/[\s\-·・,，.。()（）/／]/g,'');
+  for(const suf of ['股份有限公司','有限公司','co.ltd','coltd','inc','ltd','corp','company'])
+    if(v.endsWith(suf))v=v.slice(0,-suf.length);
+  return v||n.id;
+}
+const crossGap=()=>58*Math.max(0.45,Math.min(1,Math.min(VW,VH)/800));
+// Space layoutGraph 移植＋群組分離：簇種子分區、跨簇斥力加強、邊長分級、橫向展開塞框
 function layoutGraph(ns,es){
   const deg={};ns.forEach(n=>deg[n.id]=0);
   es.forEach(e=>{if(deg[e.a]!=null)deg[e.a]++;if(deg[e.b]!=null)deg[e.b]++});
   const sorted=ns.slice().sort((a,b)=>deg[b.id]-deg[a.id]||String(a.name).localeCompare(String(b.name),'zh-Hant'));
-  const cx=VW/2,cy=TOPRES+(VH-TOPRES)/2,stretch=Math.max(0.65,Math.min(1.45,VW/VH*0.85));
-  sorted.forEach((n,i)=>{if(n.me){n.x=cx;n.y=cy}else{const r=[170,260,350][i%3],a=i/Math.max(sorted.length,1)*Math.PI*2-Math.PI/2;
-    n.x=cx+Math.cos(a)*r*stretch;n.y=cy+Math.sin(a)*r}n.vx=0;n.vy=0;n.deg=deg[n.id];
-    n.r=n.me?18:(n.external?12:13+Math.min(deg[n.id],10)*1.3)});
+  const cx=VW/2,cy=TOPRES+(VH-TOPRES)/2;
+  // 簇種子：每公司一扇區中心（橢圓環、依簇大小排序），簇內小圓散布，群組一開始就分開
+  const groups={};ns.forEach(n=>{n.grp=grpKey(n);(groups[n.grp]=groups[n.grp]||[]).push(n)});
+  const gkeys=Object.keys(groups).filter(k=>k!=='__me__')
+    .sort((a,b)=>groups[b].length-groups[a].length||a.localeCompare(b,'zh-Hant'));
+  const gcen={};
+  gkeys.forEach((k,gi)=>{const a=gi/Math.max(gkeys.length,1)*Math.PI*2-Math.PI/2;
+    const ring=groups[k].length>1?0.30:0.40;
+    gcen[k]={x:cx+Math.cos(a)*VW*ring,y:cy+Math.sin(a)*(VH-TOPRES)*ring}});
+  sorted.forEach(n=>{n.vx=0;n.vy=0;n.deg=deg[n.id];
+    n.r=n.me?18:(n.external?12:13+Math.min(deg[n.id],10)*1.3);
+    if(n.me){n.x=cx;n.y=cy;return}
+    const sib=groups[n.grp],si=sib.indexOf(n),c=gcen[n.grp];
+    if(sib.length===1){n.x=c.x;n.y=c.y}
+    else{const a=si/sib.length*Math.PI*2-Math.PI/2,rr=52+Math.min(sib.length,6)*13;
+      n.x=c.x+Math.cos(a)*rr;n.y=c.y+Math.sin(a)*rr*0.8}});
   const idx={};ns.forEach(n=>idx[n.id]=n);
   const iters=ns.length<=60?260:(ns.length<=120?160:90);
   for(let it=0;it<iters;it++){const cool=1-it/iters;
     for(let i=0;i<ns.length;i++)for(let j=i+1;j<ns.length;j++){const a=ns[i],b=ns[j];
       let dx=a.x-b.x,dy=a.y-b.y,d2=dx*dx+dy*dy||1,d=Math.sqrt(d2);
-      const f=Math.min(22000/d2,5)*cool;a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f}
+      const mult=(a.grp===b.grp)?0.75:2.3;
+      const f=Math.min(26000/d2,6)*mult*cool;a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f}
+    // 簇心斥力：不同群組質心太近時整簇推開，保持簇間間隙
+    const cen={};gkeys.forEach(k=>{let x=0,y=0;groups[k].forEach(n=>{x+=n.x;y+=n.y});
+      cen[k]={x:x/groups[k].length,y:y/groups[k].length,r:75+Math.sqrt(groups[k].length)*58}});
+    for(let i=0;i<gkeys.length;i++)for(let j=i+1;j<gkeys.length;j++){
+      const A=cen[gkeys[i]],B=cen[gkeys[j]];
+      let dx=A.x-B.x,dy=A.y-B.y,d=Math.sqrt(dx*dx+dy*dy)||1,want=A.r+B.r+crossGap();
+      if(d<want){const f=(want-d)*0.012*cool,ux=dx/d,uy=dy/d;
+        groups[gkeys[i]].forEach(n=>{n.vx+=ux*f;n.vy+=uy*f});
+        groups[gkeys[j]].forEach(n=>{n.vx-=ux*f;n.vy-=uy*f})}}
     es.forEach(e=>{const a=idx[e.a],b=idx[e.b];if(!a||!b)return;
       let dx=b.x-a.x,dy=b.y-a.y,d=Math.sqrt(dx*dx+dy*dy)||1;
-      const rest=(a.me||b.me)?260:Math.max(130,230-e.weight*10),f=(d-rest)*0.02*cool;
+      const same=a.grp===b.grp;
+      const rest=(a.me||b.me)?300:(same?Math.max(105,185-e.weight*8):Math.max(195,335-e.weight*12));
+      const f=(d-rest)*((a.me||b.me)?0.012:(same?0.035:0.008))*cool;
       a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f});
-    ns.forEach(n=>{n.vx+=(cx-n.x)*0.002*cool;n.vy+=(cy-n.y)*0.002*cool;
+    ns.forEach(n=>{n.vx+=(cx-n.x)*0.0012*cool;n.vy+=(cy-n.y)*0.002*cool;
       n.vx*=0.72;n.vy*=0.72;
       n.x+=Math.max(-14,Math.min(14,n.vx));n.y+=Math.max(-14,Math.min(14,n.vy))})}
   collide(ns,null,90);
@@ -183,21 +217,24 @@ function layoutGraph(ns,es){
   ns.forEach(n=>{minx=Math.min(minx,n.x-n.r);maxx=Math.max(maxx,n.x+n.r);miny=Math.min(miny,n.y-n.r);maxy=Math.max(maxy,n.y+n.r+16)});
   const mg=Math.min(60,Math.max(24,Math.min(VW,VH)*0.07));
   const s=Math.min(3,(VW-2*mg)/Math.max(maxx-minx,1),(VH-TOPRES-2*mg)/Math.max(maxy-miny,1));
-  const ox0=(VW-(maxx-minx)*s)/2-minx*s, oy0=TOPRES+(VH-TOPRES-(maxy-miny)*s)/2-miny*s;
-  ns.forEach(n=>{n.x=n.x*s+ox0;n.y=n.y*s+oy0});
+  // 橫向展開：高度限制塞框時把 x 拉開用滿滿版寬度（只拉位置、不變形節點），避免擠中央
+  const sx=Math.max(1,Math.min(2.0,(VW-2*mg)/Math.max((maxx-minx)*s,1)));
+  const ccx=(minx+maxx)/2;
+  const oy0=TOPRES+(VH-TOPRES-(maxy-miny)*s)/2-miny*s;
+  ns.forEach(n=>{n.x=VW/2+(n.x-ccx)*s*sx;n.y=n.y*s+oy0});
   const clampAll=()=>ns.forEach(n=>{const mx=Math.max(n.r+20,effR(n)+4);
       n.x=Math.max(mx,Math.min(VW-mx,n.x));
-      n.y=Math.max(TOPRES+n.r+18,Math.min(VH-n.r-24,n.y))});
+      n.y=Math.max(TOPRES+n.r+8,Math.min(VH-n.r-(MOBILE?56:28),n.y))});
   for(let k=0;k<8;k++){collide(ns,null,30);clampAll()}
   collide(ns,null,60);clampAll();collide(ns,null,30);clampAll();
   return ns;
 }
-// 碰撞避讓：節點＋標籤不重疊（有效半徑含標籤半寬，最小間距 effA+effB+34）
+// 碰撞避讓：節點＋標籤不重疊；不同群組再加 crossGap 間隙（bounding box 零重疊）
 function effR(n){return Math.max(n.r+18,Math.min(String(n.name||'').length,9)*7.5)}
 function collide(ns,pinned,rounds){
   for(let k=0;k<rounds;k++){let moved=0;
     for(let i=0;i<ns.length;i++)for(let j=i+1;j<ns.length;j++){const a=ns[i],b=ns[j];
-      let dx=b.x-a.x,dy=b.y-a.y,d=Math.sqrt(dx*dx+dy*dy),min=effR(a)+effR(b)+34;
+      let dx=b.x-a.x,dy=b.y-a.y,d=Math.sqrt(dx*dx+dy*dy),min=effR(a)+effR(b)+34+((a.grp||grpKey(a))===(b.grp||grpKey(b))?0:crossGap());
       if(d<min){if(d<0.01){dx=(i-j)||1;dy=1;d=Math.sqrt(dx*dx+dy*dy)}
         const push=(min-d)/2,ux=dx/d,uy=dy/d;
         if(a!==pinned){a.x-=ux*push;a.y-=uy*push}
@@ -223,7 +260,8 @@ function visibleGraph(){
 function rebuild(){const g=visibleGraph();nodes=g.ns;edges=g.es;by={};nodes.forEach(n=>by[n.id]=n);
   renderChips();
   const bar=document.querySelector('.mapbar'),sr=svg.getBoundingClientRect();
-  TOPRES=bar&&sr.height?Math.min(VH*0.45,(bar.offsetHeight+18)/sr.height*VH):0;
+  // 頂部保留區＝浮動面板（工具列＋chips）實際底緣＋安全邊，節點與標籤不被遮
+  TOPRES=bar&&sr.height?Math.min(VH*0.5,(bar.getBoundingClientRect().bottom-sr.top+16)/sr.height*VH):0;
   layoutGraph(nodes,edges);scale=1;ox=0;oy=0;draw();renderStats()}
 function renderStats(){
   const deg={};edges.forEach(e=>{if(e.a!=='__me__')deg[e.a]=(deg[e.a]||0)+1;if(e.b!=='__me__')deg[e.b]=(deg[e.b]||0)+1});
@@ -289,10 +327,13 @@ function simTick(pinned){
   const cx=VW/2,cy=TOPRES+(VH-TOPRES)/2;
   for(let i=0;i<nodes.length;i++)for(let j=i+1;j<nodes.length;j++){const a=nodes[i],b=nodes[j];
     let dx=a.x-b.x,dy=a.y-b.y,d2=dx*dx+dy*dy||1,d=Math.sqrt(d2);
-    const f=Math.min(22000/d2,5)*0.6;a.vx=(a.vx||0)+dx/d*f;a.vy=(a.vy||0)+dy/d*f;b.vx=(b.vx||0)-dx/d*f;b.vy=(b.vy||0)-dy/d*f}
+    const mult=((a.grp||grpKey(a))===(b.grp||grpKey(b)))?0.75:2.3;
+    const f=Math.min(26000/d2,6)*mult*0.6;a.vx=(a.vx||0)+dx/d*f;a.vy=(a.vy||0)+dy/d*f;b.vx=(b.vx||0)-dx/d*f;b.vy=(b.vy||0)-dy/d*f}
   edges.forEach(e=>{const a=by[e.a],b=by[e.b];if(!a||!b)return;
     let dx=b.x-a.x,dy=b.y-a.y,d=Math.sqrt(dx*dx+dy*dy)||1;
-    const rest=(a.me||b.me)?260:Math.max(130,230-e.weight*10),f=(d-rest)*0.03;
+    const same=(a.grp||grpKey(a))===(b.grp||grpKey(b));
+    const rest=(a.me||b.me)?300:(same?Math.max(105,185-e.weight*8):Math.max(195,335-e.weight*12));
+    const f=(d-rest)*((a.me||b.me)?0.018:(same?0.045:0.012));
     a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f});
   let energy=0;
   nodes.forEach(n=>{if(n===pinned){n.vx=0;n.vy=0;return}
