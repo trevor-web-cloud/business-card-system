@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """人脈管理器副機版：多使用者、獨立池、OTP 登入。Python stdlib only."""
-import csv, hashlib, hmac, html, io, json, os, re, secrets, smtplib, sqlite3, time, urllib.parse, urllib.request, urllib.error, zipfile
+import csv, gzip, hashlib, hmac, html, io, json, os, re, secrets, smtplib, sqlite3, threading, time, urllib.parse, urllib.request, urllib.error, zipfile
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -74,9 +74,14 @@ def audit(c, actor, action, target="", detail=""):
 def send_mail(to, subject, body):
     if not SMTP_USER or not SMTP_PASS: raise RuntimeError("SMTP 未設定")
     m = EmailMessage(); m["From"] = SMTP_USER; m["To"] = to; m["Subject"] = subject; m.set_content(body)
-    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as s:
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10) as s:
         s.starttls(); s.login(SMTP_USER, SMTP_PASS); s.send_message(m)
 
+def send_mail_async(to, subject, body):
+    threading.Thread(target=lambda: _mail_quiet(to, subject, body), daemon=True).start()
+def _mail_quiet(to, subject, body):
+    try: send_mail(to, subject, body)
+    except Exception: pass
 def parse_list(v):
     if isinstance(v, list): return [str(x) for x in v if str(x).strip()]
     try:
@@ -149,6 +154,21 @@ def photo_path(owner, cid, side):
 
 def has_photo(owner, cid, side):
     return os.path.exists(photo_path(owner, cid, side))
+
+THUMBS = os.path.join(DATA, "thumbs")
+def thumb_path(owner, cid, side):
+    src = photo_path(owner, cid, side)
+    d = os.path.join(THUMBS, str(owner)); os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, f"{cid}-{side}.jpg")
+    if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
+        return dst
+    try:
+        from PIL import Image
+        im = Image.open(src).convert("RGB"); im.thumbnail((192, 192))
+        im.save(dst, "JPEG", quality=72)
+        return dst
+    except Exception:
+        return src
 
 CSS = """*{box-sizing:border-box}body{font-family:-apple-system,'PingFang TC','Microsoft JhengHei',sans-serif;margin:0;background:#f4f6f8;color:#1c2733;font-size:16px}
 header{background:#14532d;color:#fff;padding:10px 14px;display:flex;gap:14px;align-items:center;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;scrollbar-width:thin}
@@ -400,7 +420,7 @@ function draw(){
     let inner='';
     if(n.me){inner=`<circle cx='${n.x}' cy='${n.y}' r='18' fill='#d97706' stroke='#fff' stroke-width='2'/><text x='${n.x}' y='${n.y+5}' text-anchor='middle' font-size='15' fill='#fff' font-weight='bold'>我</text>`}
     else if(n.external){inner=`<circle cx='${n.x}' cy='${n.y}' r='12' fill='#fffdf8' stroke='#7c3aed' stroke-dasharray='4 3' stroke-width='2'/><text x='${n.x}' y='${n.y+4}' text-anchor='middle' font-size='11' fill='#7c3aed' font-weight='bold'>${escJ((n.name||'?').slice(0,1))}</text>`}
-    else if(n.front){inner=`<defs><clipPath id='cp-${escJ(n.id)}'><circle cx='${n.x}' cy='${n.y}' r='${n.r}'/></clipPath></defs><image href='/photo/${n.owner}/${escJ(n.id)}/front' x='${n.x-n.r*1.5}' y='${n.y-n.r}' width='${n.r*3}' height='${n.r*2}' preserveAspectRatio='xMidYMid slice' clip-path='url(#cp-${escJ(n.id)})'/><circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='none' stroke='${ringColor(n)}' stroke-width='${selected===n.id?3.5:2.5}'/>`}
+    else if(n.front){inner=`<defs><clipPath id='cp-${escJ(n.id)}'><circle cx='${n.x}' cy='${n.y}' r='${n.r}'/></clipPath></defs><image href='/thumb/${n.owner}/${escJ(n.id)}/front' x='${n.x-n.r*1.5}' y='${n.y-n.r}' width='${n.r*3}' height='${n.r*2}' preserveAspectRatio='xMidYMid slice' clip-path='url(#cp-${escJ(n.id)})'/><circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='none' stroke='${ringColor(n)}' stroke-width='${selected===n.id?3.5:2.5}'/>`}
     else{inner=`<circle cx='${n.x}' cy='${n.y}' r='${n.r}' fill='${ringColor(n)}' stroke='${selected===n.id?'#111':'#fff'}' stroke-width='${selected===n.id?3.5:1.5}'/><text x='${n.x}' y='${n.y+4}' text-anchor='middle' font-size='${MOBILE?16:11}' fill='#fff' font-weight='bold'>${escJ((n.name||'?').slice(0,1))}</text>`}
     const label=(showLabels&&(nodes.length<=60||selected===n.id||neigh.has(n.id)||(n.deg||0)>=4))
       ?`<text x='${n.x}' y='${n.y+n.r+15}' text-anchor='middle' font-size='${MOBILE?18:11}' fill='#1c2733' style='paint-order:stroke;stroke:#fffdf8;stroke-width:3'>${escJ(String(n.name||'').slice(0,9)+(n.grade?' ['+n.grade+']':''))}</text>`:'';
@@ -568,11 +588,20 @@ globalThis.__mapTest={layoutGraph,collide,simTick,fitSize,get nodes(){return nod
 """
 
 class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
+    def _gzip(self, b, ctype):
+        if len(b) > 1024 and "gzip" in self.headers.get("Accept-Encoding", "") and \
+           ctype.split(";")[0] in ("text/html", "application/json", "text/plain", "text/csv", "image/svg+xml"):
+            return gzip.compress(b, 6), True
+        return b, False
     def send_html(self, body, code=200, headers=None):
-        b = body.encode()
+        b, gz = self._gzip(body.encode(), "text/html")
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        if gz: self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Cache-Control", "private, no-cache")
         self.send_header("Content-Length", str(len(b)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -580,13 +609,23 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
         for k, v in (headers or {}).items(): self.send_header(k, v)
         self.end_headers(); self.wfile.write(b)
-    def send_bytes(self, b, ctype, filename=None, code=200):
-        self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(b)))
+    def send_bytes(self, b, ctype, filename=None, code=200, cache=None, etag=None):
+        if etag and self.headers.get("If-None-Match") == etag:
+            self.send_response(304); self.send_header("ETag", etag)
+            if cache: self.send_header("Cache-Control", cache)
+            self.send_header("Content-Length", "0"); self.end_headers(); return
+        b, gz = self._gzip(b, ctype)
+        self.send_response(code); self.send_header("Content-Type", ctype)
+        if gz: self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        if cache: self.send_header("Cache-Control", cache)
+        if etag: self.send_header("ETag", etag)
+        self.send_header("Content-Length", str(len(b)))
         self.send_header("X-Content-Type-Options", "nosniff")
         if filename: self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(filename)}")
         self.end_headers(); self.wfile.write(b)
     def redirect(self, to, headers=None):
-        self.send_response(303); self.send_header("Location", to)
+        self.send_response(303); self.send_header("Location", to); self.send_header("Content-Length", "0")
         for k, v in (headers or {}).items(): self.send_header(k, v)
         self.end_headers()
     def form(self):
@@ -635,7 +674,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/new": return self.edit_page(c, user, None)
         if path.startswith("/c/"): return self.detail_page(c, user, path[3:], int(q["owner"]) if q.get("owner","").isdigit() and user["role"]=="admin" else None)
         if path.startswith("/edit/"): return self.edit_page(c, user, path[6:])
-        if path.startswith("/photo/"):
+        if path.startswith("/photo/") or path.startswith("/thumb/"):
             _, _, owner, cid, side = path.split("/")
             owner = int(owner)
             if owner != user["id"] and user["role"] != "admin": return self.send_html("forbidden", 403)
@@ -643,7 +682,10 @@ class H(BaseHTTPRequestHandler):
             if not os.path.exists(p): return self.send_html("not found", 404)
             if owner != user["id"]:
                 audit(c, user["email"], "cross_pool_photo", cid, f"owner={owner}"); c.commit()
-            return self.send_bytes(open(p, "rb").read(), "image/jpeg")
+            if path.startswith("/thumb/"): p = thumb_path(owner, cid, side)
+            st = os.stat(p); etag = f'"{int(st.st_mtime)}-{st.st_size}"'
+            return self.send_bytes(open(p, "rb").read(), "image/jpeg",
+                                   cache="private, max-age=86400", etag=etag)
         if path == "/scan": return self.scan_page(c, user, q)
         if path.startswith("/scan-api/"): return self.scan_proxy(c, user, path[10:], None)
         if path == "/trash": return self.trash_page(c, user)
@@ -655,13 +697,13 @@ class H(BaseHTTPRequestHandler):
         return self.send_html(page("404", "<div class=card>找不到頁面</div>", user), 404)
 
 
-    def scanner_req(self, user, path, raw=None):
+    def scanner_req(self, user, path, raw=None, timeout=15):
         req = urllib.request.Request(SCANNER_URL + path, data=raw,
             headers={"Content-Type": "application/json", "X-Ingest-Token": INGEST_TOKEN,
                      "X-User-Email": user["email"], "X-User-Role": user["role"]},
             method="POST" if raw is not None else "GET")
         try:
-            with urllib.request.urlopen(req, timeout=180) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status, r.headers.get("Content-Type", "application/json"), r.read()
         except urllib.error.HTTPError as e:
             return e.code, e.headers.get("Content-Type", "application/json"), e.read()
@@ -700,7 +742,7 @@ class H(BaseHTTPRequestHandler):
         qs = urllib.parse.urlparse(self.path).query
         path = "/" + sub + (("?" + qs) if qs else "")
         try:
-            code, ctype, body = self.scanner_req(user, path, raw)
+            code, ctype, body = self.scanner_req(user, path, raw, timeout=180 if sub in ("scan", "save", "resend") else 15)
         except Exception as e:
             return self.send_bytes(json.dumps({"ok": False, "error": f"掃描服務無法連線：{e}"}, ensure_ascii=False).encode(), "application/json", code=502)
         return self.send_bytes(body, ctype, code=code)
@@ -778,7 +820,7 @@ class H(BaseHTTPRequestHandler):
                       if user["role"] != "viewer" else "")
             body += f"<div class=card><h3>{esc(comp)} <span class=mut>{len(ds)}</span> {co_box}</h3><table>"
             for d in ds:
-                thumb = f"<img src='/photo/{user['id']}/{d['id']}/front' style='width:64px;border-radius:6px'>" if has_photo(user["id"], d["id"], "front") else ""
+                thumb = f"<img loading=lazy src='/thumb/{user['id']}/{d['id']}/front' style='width:64px;border-radius:6px'>" if has_photo(user["id"], d["id"], "front") else ""
                 sel = (f"<input type=checkbox class=selbox value=\"{esc(d['id'])}\" data-company=\"{esc(comp)}\" style='width:auto'>"
                        if user["role"] != "viewer" else "")
                 body += (f"<tr><td style='width:28px'>{sel}</td><td style='width:72px'>{thumb}</td>"
@@ -1733,7 +1775,7 @@ class H(BaseHTTPRequestHandler):
                 c.execute("DELETE FROM otp WHERE email=?", (em,))
                 c.execute("INSERT INTO otp VALUES(?,?,?,?,?)", (em, sha(em + code), time.time() + 600, 0, time.time()))
                 c.commit()
-                try: send_mail(em, "[人脈管理器] 登入驗證碼", f"您的 One-time PIN：{code}\n10 分鐘內有效，單次使用。非本人操作請忽略。")
+                try: send_mail_async(em, "[人脈管理器] 登入驗證碼", f"您的 One-time PIN：{code}\n10 分鐘內有效，單次使用。非本人操作請忽略。")
                 except Exception: pass
         return self.send_html(page("驗證", msg + form))
 
@@ -1871,7 +1913,7 @@ class H(BaseHTTPRequestHandler):
                     c.execute("DELETE FROM otp WHERE email=?", (em,))
                     c.execute("INSERT INTO otp VALUES(?,?,?,?,?)", (em, sha(em + code), time.time() + 600, 0, time.time()))
                     c.commit()
-                    try: send_mail(em, "[名片掃描] 登入驗證碼", f"您的 One-time PIN：{code}\n10 分鐘內有效，單次使用。非本人操作請忽略。")
+                    try: send_mail_async(em, "[名片掃描] 登入驗證碼", f"您的 One-time PIN：{code}\n10 分鐘內有效，單次使用。非本人操作請忽略。")
                     except Exception: pass
             return self.send_bytes(b'{"ok":true}', "application/json")
         if act == "otp_verify":
@@ -1947,4 +1989,4 @@ if __name__ == "__main__":
         cron_jobs()
     else:
         init_db()
-        ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+        srv = ThreadingHTTPServer(("127.0.0.1", PORT), H); srv.daemon_threads = True; srv.request_queue_size = 64; srv.serve_forever()
