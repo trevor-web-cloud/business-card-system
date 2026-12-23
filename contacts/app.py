@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """人脈管理器副機版：多使用者、獨立池、OTP 登入。Python stdlib only."""
-import csv, gzip, hashlib, hmac, html, io, json, os, re, secrets, smtplib, sqlite3, threading, time, urllib.parse, urllib.request, urllib.error, zipfile
+import csv, gzip, hashlib, hmac, html, io, json, os, re, secrets, smtplib, sqlite3, subprocess, threading, time, urllib.parse, urllib.request, urllib.error, zipfile
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +26,15 @@ GRADES = ["A", "B", "C"]
 ITYPES = ["拜訪", "電話", "郵件", "展會", "認識", "其他"]
 GRADE_BADGE = {"A": "#b91c1c", "B": "#d97706", "C": "#64748b"}
 PRODUCT_PRESETS = ["Cover Tape", "TIM 導熱", "ESD 防靜電", "CPO 矽光子", "GaN"]
+ATTACH = os.path.join(DATA, "attachments")
+ATTACH_EXTS = {"xlsx", "xls", "docx", "doc", "pdf", "txt", "md", "jpg", "jpeg", "png"}
+ATTACH_MAX = 20_000_000
+ATTACH_CTYPES = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                 "xls": "application/vnd.ms-excel",
+                 "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                 "doc": "application/msword", "pdf": "application/pdf",
+                 "txt": "text/plain; charset=utf-8", "md": "text/markdown; charset=utf-8",
+                 "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png"}
 
 def now(): return datetime.now(TZ)
 def ts(): return now().isoformat(timespec="seconds")
@@ -32,7 +42,7 @@ def esc(s): return html.escape(str(s or ""), quote=True)
 def sha(s): return hashlib.sha256(s.encode()).hexdigest()
 
 def db():
-    os.makedirs(PHOTOS, exist_ok=True)
+    os.makedirs(PHOTOS, exist_ok=True); os.makedirs(ATTACH, exist_ok=True)
     c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
     return c
@@ -52,6 +62,7 @@ def init_db():
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS interactions(id INTEGER PRIMARY KEY, owner_id INTEGER, contact_id TEXT, type TEXT, date TEXT, content TEXT, next_step TEXT DEFAULT '', next_date TEXT DEFAULT '', created TEXT, updated TEXT, deleted_at TEXT);
     CREATE TABLE IF NOT EXISTS product_tag_defs(id INTEGER PRIMARY KEY, owner_id INTEGER, name TEXT, created TEXT, UNIQUE(owner_id,name));
+    CREATE TABLE IF NOT EXISTS attachments(id INTEGER PRIMARY KEY, owner_id INTEGER, contact_id TEXT, interaction_id INTEGER, filename TEXT, stored_name TEXT, size INTEGER, ext TEXT, text TEXT DEFAULT '', extract_status TEXT DEFAULT '', created TEXT, deleted_at TEXT);
     """)
     qcols = [r[1] for r in c.execute("PRAGMA table_info(notify_queue)")]
     if "attempts" not in qcols: c.execute("ALTER TABLE notify_queue ADD COLUMN attempts INTEGER DEFAULT 0")
@@ -173,6 +184,150 @@ def sync_contact_crm(c, owner, cid, prefer_next=None, next_step=""):
     else:
         c.execute("UPDATE contacts SET last_contact=?,next_contact=?,updated=? WHERE owner_id=? AND id=?",
                   (last or "", nxt or "", ts(), owner, cid))
+
+
+def _xml_texts(data, tag_suffix):
+    out = []
+    try:
+        root = ET.fromstring(data)
+        for el in root.iter():
+            if el.tag.rsplit("}", 1)[-1] == tag_suffix and el.text:
+                out.append(el.text)
+    except Exception:
+        pass
+    return out
+
+def extract_text(ext, data):
+    """副機本機萃取文字（不送雲端、無 AI）。回 (text, status)。"""
+    try:
+        if ext in ("jpg", "jpeg", "png"):
+            return "", "圖片附件，未萃取文字"
+        if ext in ("txt", "md"):
+            for enc in ("utf-8-sig", "cp950", "gb18030"):
+                try: return data.decode(enc), "已萃取文字"
+                except Exception: continue
+            return data.decode("utf-8", "replace"), "已萃取文字（編碼近似）"
+        if ext == "docx":
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                root = ET.fromstring(z.read("word/document.xml"))
+            paras = []
+            for para in root.iter():
+                if para.tag.rsplit("}", 1)[-1] == "p":
+                    t = "".join(e.text or "" for e in para.iter()
+                                if e.tag.rsplit("}", 1)[-1] == "t")
+                    if t.strip(): paras.append(t)
+            txt = "\n".join(paras)
+            return txt, "已萃取文字" if txt else "萃取完成但無文字內容"
+        if ext == "xlsx":
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                names = z.namelist()
+                shared = []
+                if "xl/sharedStrings.xml" in names:
+                    root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+                    for si in root:
+                        shared.append("".join(t.text or "" for t in si.iter()
+                                              if t.tag.rsplit("}", 1)[-1] == "t"))
+                lines = []
+                for name in sorted(n for n in names
+                                   if re.match(r"xl/worksheets/sheet\d+\.xml$", n)):
+                    root = ET.fromstring(z.read(name))
+                    for row in root.iter():
+                        if row.tag.rsplit("}", 1)[-1] != "row": continue
+                        cells = []
+                        for cell in row:
+                            if cell.tag.rsplit("}", 1)[-1] != "c": continue
+                            t = cell.get("t", "")
+                            v = next((e.text for e in cell
+                                      if e.tag.rsplit("}", 1)[-1] == "v"), None)
+                            if t == "s" and v is not None:
+                                try: cells.append(shared[int(v)])
+                                except Exception: cells.append("")
+                            elif t == "inlineStr":
+                                cells.append("".join(e.text or "" for e in cell.iter()
+                                                     if e.tag.rsplit("}", 1)[-1] == "t"))
+                            else:
+                                cells.append(v or "")
+                        if any(cells): lines.append("\t".join(cells))
+            txt = "\n".join(lines)
+            return txt, "已萃取文字" if txt else "萃取完成但無文字內容"
+        if ext == "pdf":
+            try:
+                r = subprocess.run(["pdftotext", "-layout", "-", "-"], input=data,
+                                   capture_output=True, timeout=60)
+                if r.returncode == 0:
+                    txt = r.stdout.decode("utf-8", "replace").strip()
+                    return txt, "已萃取文字" if txt else "萃取完成但無文字內容（可能為掃描影像 PDF）"
+            except Exception:
+                pass
+            return "", "萃取失敗：pdftotext 無法解析"
+        if ext in ("doc", "xls"):
+            # 舊 OLE 二進位格式無函式庫：UTF-16LE 可讀片段粗萃取，明示為部分結果
+            raw = data.decode("utf-16le", "ignore")
+            runs = re.findall(r"[\u4e00-\u9fff\u3400-\u4dbfA-Za-z0-9 ,.，。、：；（）()\-_/]{4,}", raw)
+            txt = "\n".join(r.strip() for r in runs if len(r.strip()) >= 4)
+            return txt[:200000], "舊格式粗萃取（部分文字，建議轉存 docx/xlsx 後重傳）"
+        return "", "不支援的格式，未萃取"
+    except Exception as e:
+        return "", f"萃取失敗：{type(e).__name__}"
+
+def clean_filename(fn):
+    fn = os.path.basename(str(fn or "").replace("\\", "/")).strip()
+    fn = re.sub(r"[\x00-\x1f<>:\"/?*|]", "_", fn)[:120]
+    return fn or "attachment"
+
+def save_attachments(c, user, cid, iid, files):
+    """files: [(filename, data)]；先全驗證再寫入。回錯誤訊息或 None。"""
+    checked = []
+    for fn, data in files:
+        fn = clean_filename(fn)
+        ext = fn.rsplit(".", 1)[-1].lower() if "." in fn else ""
+        if ext not in ATTACH_EXTS:
+            return f"附件「{fn}」格式不支援（限 xlsx/xls/docx/doc/pdf/txt/md/jpg/png）"
+        if len(data) > ATTACH_MAX:
+            return f"附件「{fn}」超過 20MB 上限"
+        if not data:
+            return f"附件「{fn}」為空檔"
+        checked.append((fn, ext, data))
+    for fn, ext, data in checked:
+        text, status = extract_text(ext, data)
+        cur = c.execute("INSERT INTO attachments(owner_id,contact_id,interaction_id,filename,stored_name,size,ext,text,extract_status,created)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (user["id"], cid, iid, fn, "", len(data), ext, text[:1000000], status, ts()))
+        aid = cur.lastrowid
+        stored = f"{aid}-{secrets.token_hex(6)}.{ext}"
+        d = os.path.join(ATTACH, str(user["id"])); os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, stored), "wb") as fh: fh.write(data)
+        c.execute("UPDATE attachments SET stored_name=? WHERE id=?", (stored, aid))
+        audit(c, user["email"], "attachment_add", cid, f"interaction={iid} file={fn} size={len(data)} status={status}")
+    return None
+
+def parse_multipart(raw, ctype):
+    """回 (fields dict, files [(field, filename, data)])；正確處理 binary 結尾。"""
+    m = re.search(r"boundary=(.+)$", ctype or "")
+    if not m: return {}, []
+    boundary = m.group(1).strip().strip('"').encode()
+    fields, files = {}, []
+    for part in raw.split(b"--" + boundary):
+        if part in (b"", b"--", b"--\r\n", b"\r\n"): continue
+        if part.startswith(b"\r\n"): part = part[2:]
+        if part.endswith(b"--"): part = part[:-2]
+        if part.endswith(b"\r\n"): part = part[:-2]
+        if b"\r\n\r\n" not in part: continue
+        head, data = part.split(b"\r\n\r\n", 1)
+        nm = re.search(rb'name="([^"]+)"', head)
+        if not nm: continue
+        name = nm.group(1).decode("utf-8", "replace")
+        fm = re.search(rb'filename="([^"]*)"', head)
+        if fm is not None:
+            if fm.group(1):
+                files.append((name, fm.group(1).decode("utf-8", "replace"), data))
+        else:
+            fields[name] = data.decode("utf-8", "replace")
+    return fields, files
+
+def fmt_size(n):
+    n = int(n or 0)
+    return f"{n/1048576:.1f} MB" if n >= 1048576 else (f"{n/1024:.0f} KB" if n >= 1024 else f"{n} B")
 
 def photo_path(owner, cid, side):
     return os.path.join(PHOTOS, str(owner), f"{cid}-{side}.jpg")
@@ -700,7 +855,7 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
     def form(self):
         n = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(min(n, 20_000_000))
+        raw = self.rfile.read(min(n, 70_000_000))
         if "application/json" in self.headers.get("Content-Type", ""):
             try: return json.loads(raw or b"{}"), raw
             except Exception: return {}, raw
@@ -756,6 +911,8 @@ class H(BaseHTTPRequestHandler):
             st = os.stat(p); etag = f'"{int(st.st_mtime)}-{st.st_size}"'
             return self.send_bytes(open(p, "rb").read(), "image/jpeg",
                                    cache="private, max-age=86400", etag=etag)
+        if path.startswith("/attachment/"):
+            return self.attachment_download(c, user, path[12:])
         if path == "/scan": return self.scan_page(c, user, q)
         if path.startswith("/scan-api/"): return self.scan_proxy(c, user, path[10:], None)
         if path == "/trash": return self.trash_page(c, user)
@@ -766,6 +923,25 @@ class H(BaseHTTPRequestHandler):
         if path.startswith("/export/"): return self.export(c, user, path[8:], q)
         return self.send_html(page("404", "<div class=card>找不到頁面</div>", user), 404)
 
+
+    def attachment_download(self, c, user, aid_s):
+        if not aid_s.isdigit(): return self.send_html("404", 404)
+        r = c.execute("SELECT * FROM attachments WHERE id=? AND deleted_at IS NULL", (int(aid_s),)).fetchone()
+        if not r: return self.send_html("404", 404)
+        if r["owner_id"] != user["id"] and user["role"] != "admin":
+            return self.send_html("forbidden", 403)
+        # 附件所屬互動仍須存在且未刪除
+        it = c.execute("SELECT 1 FROM interactions WHERE id=? AND owner_id=? AND deleted_at IS NULL",
+                       (r["interaction_id"], r["owner_id"])).fetchone()
+        if not it: return self.send_html("404", 404)
+        p = os.path.join(ATTACH, str(r["owner_id"]), os.path.basename(r["stored_name"]))
+        if not os.path.exists(p): return self.send_html("not found", 404)
+        if r["owner_id"] != user["id"]:
+            audit(c, user["email"], "cross_pool_attachment", r["contact_id"],
+                  f"owner={r['owner_id']} file={r['filename']}"); c.commit()
+        return self.send_bytes(open(p, "rb").read(),
+                               ATTACH_CTYPES.get(r["ext"], "application/octet-stream"),
+                               filename=r["filename"], cache="private, no-cache")
 
     def scanner_req(self, user, path, raw=None, timeout=15):
         req = urllib.request.Request(SCANNER_URL + path, data=raw,
@@ -830,17 +1006,29 @@ class H(BaseHTTPRequestHandler):
     def quick_form(self, user, cid, return_to="/"):
         if user["role"] == "viewer": return ""
         return f"""<details style='margin-top:4px'><summary class=mut style='cursor:pointer'>✎ 記一筆</summary>
-        <form method=post action=/interaction/save style='min-width:260px'>
+        <form method=post action=/interaction/save enctype='multipart/form-data' style='min-width:260px'>
         <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=contact_id value="{esc(cid)}">
         <input type=hidden name=date value="{now().strftime('%Y-%m-%d')}"><input type=hidden name=return_to value="{esc(return_to)}">
         <div class=row><select name=type>{''.join(f'<option>{t}</option>' for t in ITYPES)}</select>
         <input name=content placeholder="一句話紀錄" required></div>
         <div class=row><input name=next_step placeholder="下一步（選填）"><input type=date name=next_date></div>
+        <label class=mut>附件（選填，可多檔，單檔 ≤20MB）</label>
+        <input type=file name=attachments multiple accept='.xlsx,.xls,.docx,.doc,.pdf,.txt,.md,.jpg,.jpeg,.png'>
         <button>記錄</button></form></details>"""
 
     def list_page(self, c, user, q):
         rows = [contact_dict(r) for r in c.execute("SELECT * FROM contacts WHERE owner_id=? AND deleted_at IS NULL ORDER BY company,name", (user["id"],))]
         kw = q.get("q", "").strip().lower(); cat = q.get("category", ""); ind = q.get("industry", ""); grd = q.get("grade", ""); prod = q.get("product", "")
+        att_hits = []
+        if kw:
+            like = "%" + kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            att_hits = c.execute(
+                "SELECT a.id,a.filename,a.text,a.contact_id,i.date,i.type,i.content,ct.name,ct.company "
+                "FROM attachments a JOIN interactions i ON i.id=a.interaction_id AND i.deleted_at IS NULL "
+                "JOIN contacts ct ON ct.owner_id=a.owner_id AND ct.id=a.contact_id AND ct.deleted_at IS NULL "
+                "WHERE a.owner_id=? AND a.deleted_at IS NULL AND (a.filename LIKE ? ESCAPE '\\' OR a.text LIKE ? ESCAPE '\\') "
+                "ORDER BY i.date DESC LIMIT 50", (user["id"], like, like)).fetchall()
+        att_cids = {h["contact_id"] for h in att_hits}
         def hit(d):
             if cat and d["category"] != cat: return False
             if ind and d["industry"] != ind: return False
@@ -848,6 +1036,7 @@ class H(BaseHTTPRequestHandler):
             if grd and grd != "none" and d.get("grade", "") != grd: return False
             if prod and prod not in d["products"]: return False
             if not kw: return True
+            if d["id"] in att_cids: return True
             blob = " ".join(str(d.get(f, "")) for f in FIELDS) + " " + " ".join(d["labels"]) + " " + " ".join(d["products"])
             return kw in blob.lower()
         rows = [d for d in rows if hit(d)]
@@ -858,12 +1047,29 @@ class H(BaseHTTPRequestHandler):
         tag_opts = "".join(f'<option {"selected" if prod==t else ""} value="{esc(t)}">{esc(t)}（{n}）</option>' for t, n in sorted(tags.items()))
         msg = f"<div class=card style='background:#dcfce7'>{esc(q['msg'])}</div>" if q.get("msg") else ""
         body = msg + f"""<div class=card><form method=get><div class=row>
-        <input name=q placeholder="搜尋姓名/公司/標籤…" value="{esc(q.get('q',''))}">
+        <input name=q placeholder="搜尋姓名/公司/標籤/附件文字…" value="{esc(q.get('q',''))}">
         <select name=category><option value="">全部分類</option>{''.join(f'<option {"selected" if cat==x else ""}>{x}</option>' for x in cats)}</select>
         <select name=industry><option value="">全部產業</option>{''.join(f'<option {"selected" if ind==x else ""}>{x}</option>' for x in inds)}</select>
         <select name=grade><option value="">全部分級</option>{''.join(f'<option {"selected" if grd==x else ""} value={x}>{x} 級</option>' for x in GRADES)}<option {"selected" if grd=="none" else ""} value=none>未分級</option></select>
         <select name=product><option value="">全部產品</option>{tag_opts}</select>
         </div><button>搜尋</button> <span class=mut>共 {len(rows)} 筆</span></form></div>"""
+        if att_hits:
+            body += f"<div class=card><h3>附件命中（{len(att_hits)}）</h3>"
+            for h in att_hits:
+                txt = h["text"] or ""
+                pos = txt.lower().find(kw)
+                if pos >= 0:
+                    snip = txt[max(0, pos - 40):pos + len(kw) + 80].replace("\n", " ")
+                    snip_html = esc(snip)
+                elif kw in (h["filename"] or "").lower():
+                    snip_html = "（檔名命中）"
+                else:
+                    snip_html = ""
+                body += (f"<div style='margin:6px 0'>📎 <a href='/attachment/{h['id']}'>{esc(h['filename'])}</a> "
+                         f"<span class=mut>{esc(h['date'])} {esc(h['type'])} · {esc(h['content'])}</span><br>"
+                         f"<a href='/c/{h['contact_id']}'><b>{esc(h['name'])}</b></a> <span class=mut>{esc(h['company'])}</span>"
+                         f"{('<br><span class=mut>…'+snip_html+'…</span>') if snip_html else ''}</div>")
+            body += "</div>"
         if user["role"] != "viewer":
             body += f"""<div class=card><b>批次分級</b>
             <label style='margin-left:10px'><input type=checkbox id=selall style='width:auto'> 全選（目前清單 {len(rows)} 筆）</label>
@@ -976,23 +1182,43 @@ class H(BaseHTTPRequestHandler):
         z.addEventListener('touchend',()=>pinch=0);</script>"""
         # 互動時間軸
         irows = c.execute("SELECT * FROM interactions WHERE owner_id=? AND contact_id=? AND deleted_at IS NULL ORDER BY date DESC,id DESC", (owner, cid)).fetchall()
+        att_map = {}
+        for a in c.execute("SELECT * FROM attachments WHERE owner_id=? AND contact_id=? AND deleted_at IS NULL ORDER BY id", (owner, cid)):
+            att_map.setdefault(a["interaction_id"], []).append(a)
         tl = "<div class=card><h3>互動紀錄</h3>"
         if user["role"] != "viewer" and owner == user["id"]:
-            tl += f"""<form method=post action=/interaction/save>
+            tl += f"""<form method=post action=/interaction/save enctype='multipart/form-data'>
             <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=contact_id value="{esc(cid)}">
             <div class=row><select name=type>{''.join(f'<option>{t}</option>' for t in ITYPES)}</select>
             <input type=date name=date value="{now().strftime('%Y-%m-%d')}" required></div>
             <input name=content placeholder="一句話紀錄（必填）" required>
             <div class=row><input name=next_step placeholder="下一步（選填）"><input type=date name=next_date></div>
+            <label class=mut>訪談紀錄附件（選填，可多檔：Excel/Word/PDF/txt/md/圖片，單檔 ≤20MB；上傳後副機本機轉文字供搜尋，不送雲端）</label>
+            <input type=file name=attachments multiple accept='.xlsx,.xls,.docx,.doc,.pdf,.txt,.md,.jpg,.jpeg,.png'>
             <button>新增互動</button></form>"""
         if not irows: tl += "<p class=mut>尚無互動紀錄。</p>"
         for it in irows:
             tl += f"<div style='border-left:3px solid #15803d;padding:6px 10px;margin:8px 0'><b>{esc(it['date'])}</b> <span class=tag>{esc(it['type'])}</span> {esc(it['content'])}"
             if it["next_step"] or it["next_date"]:
                 tl += f"<br><span class=mut>下一步：{esc(it['next_step'])} {esc(it['next_date'])}</span>"
+            for a in att_map.get(it["id"], []):
+                tl += (f"<div style='margin:4px 0 4px 12px'>📎 <a href='/attachment/{a['id']}'>{esc(a['filename'])}</a> "
+                       f"<span class=mut>{fmt_size(a['size'])} · {esc((a['created'] or '')[:10])} · {esc(a['extract_status'])}"
+                       f"{('（'+str(len(a['text']))+' 字）') if a['text'] else ''}</span>")
+                if a["text"]:
+                    tl += (f"<details><summary class=mut style='cursor:pointer'>展開文字版</summary>"
+                           f"<pre style='white-space:pre-wrap;word-break:break-word;background:#f8fafc;padding:8px;border-radius:8px;max-height:420px;overflow:auto'>{esc(a['text'][:200000])}</pre></details>")
+                if user["role"] != "viewer" and owner == user["id"]:
+                    tl += (f"<form method=post action=/attachment/delete style='display:inline' "
+                           f"onsubmit=\"return confirm('刪除附件「{esc(a['filename'])}」？原檔與文字版將一併移除。')\">"
+                           f"<input type=hidden name=csrf value=\"{esc(user['_csrf'])}\">"
+                           f"<input type=hidden name=id value=\"{a['id']}\">"
+                           f"<input type=hidden name=contact_id value=\"{esc(cid)}\">"
+                           f"<button class=red style='padding:2px 8px;font-size:12px'>刪除附件</button></form>")
+                tl += "</div>"
             if user["role"] != "viewer" and owner == user["id"]:
                 tl += f"""<details><summary class=mut>編輯／刪除</summary>
-                <form method=post action=/interaction/save>
+                <form method=post action=/interaction/save enctype='multipart/form-data'>
                 <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=contact_id value="{esc(cid)}">
                 <input type=hidden name=id value="{it['id']}">
                 <div class=row><select name=type>{''.join(f'<option {"selected" if it["type"]==t else ""}>{t}</option>' for t in ITYPES)}</select>
@@ -1000,6 +1226,8 @@ class H(BaseHTTPRequestHandler):
                 <input name=content value="{esc(it['content'])}" required>
                 <div class=row><input name=next_step value="{esc(it['next_step'])}" placeholder="下一步">
                 <input type=date name=next_date value="{esc(it['next_date'])}"></div>
+                <label class=mut>追加附件（選填，可多檔，單檔 ≤20MB）</label>
+                <input type=file name=attachments multiple accept='.xlsx,.xls,.docx,.doc,.pdf,.txt,.md,.jpg,.jpeg,.png'>
                 <button class=gray>儲存修改</button></form>
                 <form method=post action=/interaction/delete onsubmit="return confirm('刪除這筆互動？')">
                 <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=id value="{it['id']}">
@@ -1745,6 +1973,14 @@ class H(BaseHTTPRequestHandler):
         # multipart fields are parsed manually for save/import
         if path in ("/save", "/import-json"):
             return self.multipart_post(c, user, path, raw)
+        if path == "/interaction/save" and "multipart/form-data" in self.headers.get("Content-Type", ""):
+            if user["role"] == "viewer":
+                return self.send_html(page("權限", "<div class=card>唯讀者不可修改。</div>", user), 403)
+            fields, files = parse_multipart(raw, self.headers.get("Content-Type", ""))
+            if not self.csrf_ok(user, fields):
+                return self.send_html(page("錯誤", "<div class=card>CSRF 驗證失敗</div>", user), 400)
+            att = [(fn, data) for name, fn, data in files if name == "attachments"]
+            return self.interaction_post(c, user, path, fields, att)
         if not self.csrf_ok(user, f): return self.send_html(page("錯誤", "<div class=card>CSRF 驗證失敗</div>", user), 400)
         if path == "/logout":
             ck = SimpleCookie(self.headers.get("Cookie", ""))
@@ -1809,7 +2045,7 @@ class H(BaseHTTPRequestHandler):
             audit(c, user["email"], "purge", f["id"]); c.commit(); return self.redirect("/trash")
         if path in ("/products/add", "/products/delete", "/products/rename"):
             return self.product_tag_post(c, user, path, f)
-        if path in ("/interaction/save", "/interaction/delete"):
+        if path in ("/interaction/save", "/interaction/delete", "/attachment/delete"):
             return self.interaction_post(c, user, path, f)
         if path == "/crm/bind-code":
             code = f"{secrets.randbelow(900000)+100000}"
@@ -1881,10 +2117,20 @@ class H(BaseHTTPRequestHandler):
         c.commit()
         return self.redirect("/products?msg=" + urllib.parse.quote(f"標籤已改名為「{new}」（{changed} 位聯絡人）"))
 
-    def interaction_post(self, c, user, path, f):
+    def interaction_post(self, c, user, path, f, att_files=None):
         cid = str(f.get("contact_id", ""))
         ct = c.execute("SELECT * FROM contacts WHERE owner_id=? AND id=? AND deleted_at IS NULL", (user["id"], cid)).fetchone()
         if not ct: return self.send_html(page("404", "<div class=card>找不到聯絡人</div>", user), 404)
+        if path == "/attachment/delete":
+            r = c.execute("SELECT * FROM attachments WHERE id=? AND owner_id=? AND contact_id=? AND deleted_at IS NULL",
+                          (int(f.get("id", 0)), user["id"], cid)).fetchone()
+            if not r: return self.send_html("404", 404)
+            p = os.path.join(ATTACH, str(user["id"]), os.path.basename(r["stored_name"]))
+            if os.path.exists(p): os.remove(p)
+            c.execute("UPDATE attachments SET deleted_at=?,text='' WHERE id=?", (ts(), r["id"]))
+            audit(c, user["email"], "attachment_delete", cid,
+                  f"interaction={r['interaction_id']} file={r['filename']} size={r['size']}")
+            c.commit(); return self.redirect(f"/c/{cid}")
         if path == "/interaction/delete":
             c.execute("UPDATE interactions SET deleted_at=?,updated=? WHERE id=? AND owner_id=? AND contact_id=?",
                       (ts(), ts(), int(f.get("id", 0)), user["id"], cid))
@@ -1898,6 +2144,13 @@ class H(BaseHTTPRequestHandler):
             return self.send_html(page("錯誤", "<div class=card>互動類型、日期、內容必填且格式正確</div>", user), 400)
         if nxt_date and not parse_date(nxt_date):
             return self.send_html(page("錯誤", "<div class=card>下一步日期格式錯誤</div>", user), 400)
+        # 附件先驗證（格式/大小），不合格不動互動資料
+        if att_files:
+            for fn, data in att_files:
+                ext = clean_filename(fn).rsplit(".", 1)[-1].lower() if "." in fn else ""
+                if ext not in ATTACH_EXTS or len(data) > ATTACH_MAX or not data:
+                    return self.send_html(page("錯誤", f"<div class=card>附件「{esc(clean_filename(fn))}」格式不支援、為空檔或超過 20MB（限 xlsx/xls/docx/doc/pdf/txt/md/jpg/png）</div>", user), 400)
+        iid = int(f["id"]) if f.get("id") else None
         if f.get("id"):
             cur = c.execute("UPDATE interactions SET type=?,date=?,content=?,next_step=?,next_date=?,updated=? WHERE id=? AND owner_id=? AND contact_id=? AND deleted_at IS NULL",
                             (itype, date, content, nxt_step, nxt_date, ts(), int(f["id"]), user["id"], cid))
@@ -1907,6 +2160,11 @@ class H(BaseHTTPRequestHandler):
         else:
             iid = add_interaction(c, user["id"], cid, itype, date, content, nxt_step, nxt_date)
             audit(c, user["email"], "interaction_add", cid, str(iid))
+        if att_files:
+            err = save_attachments(c, user, cid, iid, att_files)
+            if err:
+                c.rollback()
+                return self.send_html(page("錯誤", f"<div class=card>{esc(err)}</div>", user), 400)
         c.commit()
         back = str(f.get("return_to", ""))
         if back in ("/", "/today", "/map", "/crm") or back.startswith("/products?tag="):

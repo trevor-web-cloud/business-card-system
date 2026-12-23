@@ -5,7 +5,7 @@
 # backup key). Private key is NOT on this host;
 # restore requires the user's private key on their own computer.
 # Scope matches the previous plaintext job: /var/lib/contacts-manager
-# (SQLite via online-backup API + photos/). /etc/contacts-manager.env
+# (SQLite via online-backup API + photos/ + attachments/). /etc/contacts-manager.env
 # is intentionally excluded (contains secrets; recreate on restore).
 # Retention: newest 14 encrypted backups (+ .sha256/.manifest sidecars).
 # Legacy plaintext backup-*.tar.gz files are deleted only after a new
@@ -31,6 +31,10 @@ src.backup(dst)
 dst.close(); src.close()
 PYEOF
 cp -a /var/lib/contacts-manager/photos "$STAGE/contacts-manager/photos"
+# Interaction attachments (interview files) live beside photos; include when present.
+if [ -d /var/lib/contacts-manager/attachments ]; then
+  cp -a /var/lib/contacts-manager/attachments "$STAGE/contacts-manager/attachments"
+fi
 PLAIN="$STAGE/contacts-manager-backup-$DATE.tar.gz"
 tar czf "$PLAIN" -C "$STAGE" contacts-manager
 tar tzf "$PLAIN" > "$STAGE/listing.txt"
@@ -60,7 +64,7 @@ plaintext_sha256=$PLAIN_SHA
 plaintext_files=$FILES
 enc_recipient=your-backup-key
 enc_key_fingerprint=$FPR
-restore=gpg --decrypt $ENC_NAME > contacts-manager-backup-$DATE.tar.gz then verify sha256 equals plaintext_sha256, then tar xzf and restore contacts.db + photos/ into /var/lib/contacts-manager (recreate /etc/contacts-manager.env separately)
+restore=gpg --decrypt $ENC_NAME > contacts-manager-backup-$DATE.tar.gz then verify sha256 equals plaintext_sha256, then tar xzf and restore contacts.db + photos/ + attachments/ into /var/lib/contacts-manager (recreate /etc/contacts-manager.env separately)
 MEOF
 chmod 600 "$DEST/$ENC_NAME.sha256" "$DEST/contacts-manager-backup-$DATE.manifest.txt"
 # Retention: keep newest 14 encrypted backups with their sidecars.
