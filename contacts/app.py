@@ -27,14 +27,14 @@ ITYPES = ["拜訪", "電話", "郵件", "展會", "認識", "其他"]
 GRADE_BADGE = {"A": "#b91c1c", "B": "#d97706", "C": "#64748b"}
 PRODUCT_PRESETS = ["Cover Tape", "TIM 導熱", "ESD 防靜電", "CPO 矽光子", "GaN"]
 ATTACH = os.path.join(DATA, "attachments")
-ATTACH_EXTS = {"xlsx", "xls", "docx", "doc", "pdf", "txt", "md", "jpg", "jpeg", "png"}
-ATTACH_MAX = 20_000_000
+ATTACH_EXTS = {"xlsx", "xls", "docx", "doc", "pdf", "txt", "md"}
+ATTACH_IMG_EXTS = {"jpg", "jpeg", "png", "gif", "webp", "heic"}
+ATTACH_MAX = 5_000_000
 ATTACH_CTYPES = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                  "xls": "application/vnd.ms-excel",
                  "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                  "doc": "application/msword", "pdf": "application/pdf",
-                 "txt": "text/plain; charset=utf-8", "md": "text/markdown; charset=utf-8",
-                 "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png"}
+                 "txt": "text/plain; charset=utf-8", "md": "text/markdown; charset=utf-8"}
 
 def now(): return datetime.now(TZ)
 def ts(): return now().isoformat(timespec="seconds")
@@ -276,29 +276,29 @@ def clean_filename(fn):
     return fn or "attachment"
 
 def save_attachments(c, user, cid, iid, files):
-    """files: [(filename, data)]；先全驗證再寫入。回錯誤訊息或 None。"""
+    """files: [(filename, data)]；先全驗證＋萃取，蒸餾後只保留文字，原檔不落盤。
+    任一檔超限/格式不支援/無文字可保留 → 回錯誤訊息且不寫入任何附件。"""
     checked = []
     for fn, data in files:
         fn = clean_filename(fn)
         ext = fn.rsplit(".", 1)[-1].lower() if "." in fn else ""
+        if ext in ATTACH_IMG_EXTS:
+            return f"附件「{fn}」為圖片：蒸餾後只保留文字，圖片無文字可保留，不接受上傳（請改傳 Excel/Word/PDF/txt/md）"
         if ext not in ATTACH_EXTS:
-            return f"附件「{fn}」格式不支援（限 xlsx/xls/docx/doc/pdf/txt/md/jpg/png）"
+            return f"附件「{fn}」格式不支援（限 xlsx/xls/docx/doc/pdf/txt/md）"
         if len(data) > ATTACH_MAX:
-            return f"附件「{fn}」超過 20MB 上限"
+            return f"附件「{fn}」超過 5MB 上限（{len(data)/1000000:.1f}MB）"
         if not data:
             return f"附件「{fn}」為空檔"
-        checked.append((fn, ext, data))
-    for fn, ext, data in checked:
         text, status = extract_text(ext, data)
-        cur = c.execute("INSERT INTO attachments(owner_id,contact_id,interaction_id,filename,stored_name,size,ext,text,extract_status,created)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (user["id"], cid, iid, fn, "", len(data), ext, text[:1000000], status, ts()))
-        aid = cur.lastrowid
-        stored = f"{aid}-{secrets.token_hex(6)}.{ext}"
-        d = os.path.join(ATTACH, str(user["id"])); os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, stored), "wb") as fh: fh.write(data)
-        c.execute("UPDATE attachments SET stored_name=? WHERE id=?", (stored, aid))
-        audit(c, user["email"], "attachment_add", cid, f"interaction={iid} file={fn} size={len(data)} status={status}")
+        if not text.strip():
+            return f"附件「{fn}」{status}：無文字可保留，原檔不保存，請確認檔案內容後重傳"
+        checked.append((fn, ext, len(data), text, status + "；原檔已刪除，只保留文字"))
+    for fn, ext, size, text, status in checked:
+        c.execute("INSERT INTO attachments(owner_id,contact_id,interaction_id,filename,stored_name,size,ext,text,extract_status,created)"
+                  " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                  (user["id"], cid, iid, fn, "", size, ext, text[:1000000], status, ts()))
+        audit(c, user["email"], "attachment_add", cid, f"interaction={iid} file={fn} size={size} status={status}")
     return None
 
 def parse_multipart(raw, ctype):
@@ -925,23 +925,8 @@ class H(BaseHTTPRequestHandler):
 
 
     def attachment_download(self, c, user, aid_s):
-        if not aid_s.isdigit(): return self.send_html("404", 404)
-        r = c.execute("SELECT * FROM attachments WHERE id=? AND deleted_at IS NULL", (int(aid_s),)).fetchone()
-        if not r: return self.send_html("404", 404)
-        if r["owner_id"] != user["id"] and user["role"] != "admin":
-            return self.send_html("forbidden", 403)
-        # 附件所屬互動仍須存在且未刪除
-        it = c.execute("SELECT 1 FROM interactions WHERE id=? AND owner_id=? AND deleted_at IS NULL",
-                       (r["interaction_id"], r["owner_id"])).fetchone()
-        if not it: return self.send_html("404", 404)
-        p = os.path.join(ATTACH, str(r["owner_id"]), os.path.basename(r["stored_name"]))
-        if not os.path.exists(p): return self.send_html("not found", 404)
-        if r["owner_id"] != user["id"]:
-            audit(c, user["email"], "cross_pool_attachment", r["contact_id"],
-                  f"owner={r['owner_id']} file={r['filename']}"); c.commit()
-        return self.send_bytes(open(p, "rb").read(),
-                               ATTACH_CTYPES.get(r["ext"], "application/octet-stream"),
-                               filename=r["filename"], cache="private, no-cache")
+        # 蒸餾後只保留文字，原檔不保存，無下載；文字版在聯絡人詳情頁展開
+        return self.send_html(page("附件", "<div class=card>附件蒸餾後只保留文字，原檔已刪除不保存。請至聯絡人詳情頁的互動紀錄展開文字版。</div>", user), 410)
 
     def scanner_req(self, user, path, raw=None, timeout=15):
         req = urllib.request.Request(SCANNER_URL + path, data=raw,
@@ -1012,8 +997,8 @@ class H(BaseHTTPRequestHandler):
         <div class=row><select name=type>{''.join(f'<option>{t}</option>' for t in ITYPES)}</select>
         <input name=content placeholder="一句話紀錄" required></div>
         <div class=row><input name=next_step placeholder="下一步（選填）"><input type=date name=next_date></div>
-        <label class=mut>附件（選填，可多檔，單檔 ≤20MB）</label>
-        <input type=file name=attachments multiple accept='.xlsx,.xls,.docx,.doc,.pdf,.txt,.md,.jpg,.jpeg,.png'>
+        <label class=mut>附件（選填，可多檔，單檔 ≤5MB；蒸餾後只保留文字，原檔刪除，圖片不保留）</label>
+        <input type=file name=attachments multiple accept='.xlsx,.xls,.docx,.doc,.pdf,.txt,.md'>
         <button>記錄</button></form></details>"""
 
     def list_page(self, c, user, q):
@@ -1065,7 +1050,7 @@ class H(BaseHTTPRequestHandler):
                     snip_html = "（檔名命中）"
                 else:
                     snip_html = ""
-                body += (f"<div style='margin:6px 0'>📎 <a href='/attachment/{h['id']}'>{esc(h['filename'])}</a> "
+                body += (f"<div style='margin:6px 0'>📎 {esc(h['filename'])} "
                          f"<span class=mut>{esc(h['date'])} {esc(h['type'])} · {esc(h['content'])}</span><br>"
                          f"<a href='/c/{h['contact_id']}'><b>{esc(h['name'])}</b></a> <span class=mut>{esc(h['company'])}</span>"
                          f"{('<br><span class=mut>…'+snip_html+'…</span>') if snip_html else ''}</div>")
@@ -1193,8 +1178,8 @@ class H(BaseHTTPRequestHandler):
             <input type=date name=date value="{now().strftime('%Y-%m-%d')}" required></div>
             <input name=content placeholder="一句話紀錄（必填）" required>
             <div class=row><input name=next_step placeholder="下一步（選填）"><input type=date name=next_date></div>
-            <label class=mut>訪談紀錄附件（選填，可多檔：Excel/Word/PDF/txt/md/圖片，單檔 ≤20MB；上傳後副機本機轉文字供搜尋，不送雲端）</label>
-            <input type=file name=attachments multiple accept='.xlsx,.xls,.docx,.doc,.pdf,.txt,.md,.jpg,.jpeg,.png'>
+            <label class=mut>訪談紀錄附件（選填，可多檔：Excel/Word/PDF/txt/md，單檔 ≤5MB；副機本機轉文字供搜尋、不送雲端，蒸餾後只保留文字、原檔刪除，圖片無文字不保留）</label>
+            <input type=file name=attachments multiple accept='.xlsx,.xls,.docx,.doc,.pdf,.txt,.md'>
             <button>新增互動</button></form>"""
         if not irows: tl += "<p class=mut>尚無互動紀錄。</p>"
         for it in irows:
@@ -1202,7 +1187,7 @@ class H(BaseHTTPRequestHandler):
             if it["next_step"] or it["next_date"]:
                 tl += f"<br><span class=mut>下一步：{esc(it['next_step'])} {esc(it['next_date'])}</span>"
             for a in att_map.get(it["id"], []):
-                tl += (f"<div style='margin:4px 0 4px 12px'>📎 <a href='/attachment/{a['id']}'>{esc(a['filename'])}</a> "
+                tl += (f"<div style='margin:4px 0 4px 12px'>📎 {esc(a['filename'])} "
                        f"<span class=mut>{fmt_size(a['size'])} · {esc((a['created'] or '')[:10])} · {esc(a['extract_status'])}"
                        f"{('（'+str(len(a['text']))+' 字）') if a['text'] else ''}</span>")
                 if a["text"]:
@@ -1210,7 +1195,7 @@ class H(BaseHTTPRequestHandler):
                            f"<pre style='white-space:pre-wrap;word-break:break-word;background:#f8fafc;padding:8px;border-radius:8px;max-height:420px;overflow:auto'>{esc(a['text'][:200000])}</pre></details>")
                 if user["role"] != "viewer" and owner == user["id"]:
                     tl += (f"<form method=post action=/attachment/delete style='display:inline' "
-                           f"onsubmit=\"return confirm('刪除附件「{esc(a['filename'])}」？原檔與文字版將一併移除。')\">"
+                           f"onsubmit=\"return confirm('刪除附件「{esc(a['filename'])}」？文字版與紀錄將移除（原檔上傳時已刪除）。')\">"
                            f"<input type=hidden name=csrf value=\"{esc(user['_csrf'])}\">"
                            f"<input type=hidden name=id value=\"{a['id']}\">"
                            f"<input type=hidden name=contact_id value=\"{esc(cid)}\">"
@@ -1226,8 +1211,8 @@ class H(BaseHTTPRequestHandler):
                 <input name=content value="{esc(it['content'])}" required>
                 <div class=row><input name=next_step value="{esc(it['next_step'])}" placeholder="下一步">
                 <input type=date name=next_date value="{esc(it['next_date'])}"></div>
-                <label class=mut>追加附件（選填，可多檔，單檔 ≤20MB）</label>
-                <input type=file name=attachments multiple accept='.xlsx,.xls,.docx,.doc,.pdf,.txt,.md,.jpg,.jpeg,.png'>
+                <label class=mut>追加附件（選填，可多檔，單檔 ≤5MB；蒸餾後只保留文字，原檔刪除，圖片不保留）</label>
+                <input type=file name=attachments multiple accept='.xlsx,.xls,.docx,.doc,.pdf,.txt,.md'>
                 <button class=gray>儲存修改</button></form>
                 <form method=post action=/interaction/delete onsubmit="return confirm('刪除這筆互動？')">
                 <input type=hidden name=csrf value="{esc(user['_csrf'])}"><input type=hidden name=id value="{it['id']}">
@@ -2125,8 +2110,9 @@ class H(BaseHTTPRequestHandler):
             r = c.execute("SELECT * FROM attachments WHERE id=? AND owner_id=? AND contact_id=? AND deleted_at IS NULL",
                           (int(f.get("id", 0)), user["id"], cid)).fetchone()
             if not r: return self.send_html("404", 404)
-            p = os.path.join(ATTACH, str(user["id"]), os.path.basename(r["stored_name"]))
-            if os.path.exists(p): os.remove(p)
+            if r["stored_name"]:
+                p = os.path.join(ATTACH, str(user["id"]), os.path.basename(r["stored_name"]))
+                if os.path.isfile(p): os.remove(p)
             c.execute("UPDATE attachments SET deleted_at=?,text='' WHERE id=?", (ts(), r["id"]))
             audit(c, user["email"], "attachment_delete", cid,
                   f"interaction={r['interaction_id']} file={r['filename']} size={r['size']}")
@@ -2148,8 +2134,10 @@ class H(BaseHTTPRequestHandler):
         if att_files:
             for fn, data in att_files:
                 ext = clean_filename(fn).rsplit(".", 1)[-1].lower() if "." in fn else ""
+                if ext in ATTACH_IMG_EXTS:
+                    return self.send_html(page("錯誤", f"<div class=card>附件「{esc(clean_filename(fn))}」為圖片：蒸餾後只保留文字，圖片無文字可保留，不接受上傳</div>", user), 400)
                 if ext not in ATTACH_EXTS or len(data) > ATTACH_MAX or not data:
-                    return self.send_html(page("錯誤", f"<div class=card>附件「{esc(clean_filename(fn))}」格式不支援、為空檔或超過 20MB（限 xlsx/xls/docx/doc/pdf/txt/md/jpg/png）</div>", user), 400)
+                    return self.send_html(page("錯誤", f"<div class=card>附件「{esc(clean_filename(fn))}」格式不支援、為空檔或超過 5MB（限 xlsx/xls/docx/doc/pdf/txt/md）</div>", user), 400)
         iid = int(f["id"]) if f.get("id") else None
         if f.get("id"):
             cur = c.execute("UPDATE interactions SET type=?,date=?,content=?,next_step=?,next_date=?,updated=? WHERE id=? AND owner_id=? AND contact_id=? AND deleted_at IS NULL",
