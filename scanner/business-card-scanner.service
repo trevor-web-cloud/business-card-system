@@ -1,0 +1,16 @@
+[Unit]
+Description=Business card scanner (Inferway vision, your-server)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/business-card-scanner
+ExecStart=/home/ubuntu/business-card-scanner/.venv/bin/python /home/ubuntu/business-card-scanner/app.py
+Restart=on-failure
+RestartSec=5
+EnvironmentFile=/home/ubuntu/business-card-scanner/.env
+
+[Install]
+WantedBy=multi-user.target

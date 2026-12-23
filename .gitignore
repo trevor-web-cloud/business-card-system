@@ -1,0 +1,14 @@
+.env
+*.env
+data/
+images/
+*.db
+*.sqlite*
+*.jsonl
+*.bak-*
+__pycache__/
+*.pyc
+models/*.onnx
+relay/state*
+relay/work/
+auto-import-state.json

@@ -1,0 +1,14 @@
+# 人脈管理器副機版（2026-12-23 部署）
+- 規格：~/workspace/your_files/人脈管理器副機版規格書-2026-12-23-r2.md
+- 主機 your-server：/opt/contacts-manager/app.py（stdlib）、127.0.0.1:8097、systemd contacts-manager（專用使用者 contacts-mgr、hardened）
+- 資料 /var/lib/contacts-manager/（SQLite＋photos/）；env /etc/contacts-manager.env（600，SMTP 沿用掃描器、INGEST_TOKEN 主機產生）
+- 公開 https://contacts.example.com（Tunnel ingress 已加、備份 config.yml.bak-20261223-contacts；公開驗證 200）
+- 排程：contacts-manager-cron.timer 每日 09:00 台北 CRM Email 彙整＋Telegram 佇列；backup.timer 每日 03:30（保留 14 份，/var/backups/contacts-manager）
+- 遷移：Space 26 有效＋1 垃圾桶、照片 52 張、手動關聯 2 條；合併消失 b328917e/0bbc7945 不遷；陳顯修公司依 Space 更正為國喬
+- 待接：Telegram 發送端（VM hook 讀 /api/notify-queue，X-Ingest-Token）、掃描器併入帳號登入（第二期）、地圖匯出 PNG/SVG/HTML（第二期）
+- auto-import 排程未停用（第二期整合後再停）
+- Telegram 發送端已接通（2026-12-23）：VM hook contacts-telegram-relay（120 秒探測，待發/待綁定才喚醒）→ relay/telegram_relay.py process（綁定碼 getUpdates、連接器發送、ack/fail、去重、attempts>=5 停發）；管理員已綁定並實測收到測試推播。副機 API 新增 status/fail/enqueue/bind-code（備份 app.py.bak-20261223-tgrelay）。其他使用者綁定：網頁 CRM 頁產生 6 位綁定碼（10 分鐘）→ 傳給 @YourBot（純 6 位數字或 /bind 123456）→ 2 分鐘內完成並收到確認訊息。
+- 整合第二期已完成（2026-12-23）：掃描器併入帳號系統——contacts 新增內部 /api/auth（INGEST_TOKEN 認證，otp_request/otp_verify/user，OTP 規則同網頁登入）；ingest 拒絕唯讀者 owner（403）。掃描器 email+OTP 登入、唯讀者不可掃描/存檔、存檔即經 ingest 進登入者自己池（含處理後照片/脈絡/第二語系），cards.jsonl 與歸檔郵件保留，contacts_synced 旗標失敗可補送；舊 APP_PASSWORD 與 X-Access-Token 完全退役（.env 行已移除，備援為 OTP 重寄＋管理員一次性登入連結）。business-card-auto-import 每小時排程已停用（定義保留），Space 版為唯讀快照不再同步。驗收：管理員 OTP 登入存測試卡即時進池含雙面照片、歸檔郵件寄出、測試資料已刪（26 筆不變）；唯讀者存檔/掃描 403；未登入 401；掃描器 session 記憶體內、重啟需重登（contacts session 在 DB、重啟不登出）。
+- 人脈地圖中心化（2026-12-23 使用者截圖回報修正）：中心「我」節點（登入者，全池合併地圖亦以管理員為中心）、聯絡人依公司分群放射（同公司相鄰成簇、扇區正比人數）、中心連線＋原關聯線保留、拖曳/縮放不變。座標證據：ME(450,280) 中心距 0、26 節點/13 公司群/26 條中心線。備份 app.py.bak-20261223-mapcenter。
+- 整合為一（2026-12-23 使用者授權）：contacts 為唯一入口，導覽新增「掃描名片」/scan——contacts 內嵌掃描器原頁面並以同機 API 代理（/scan-api/*，INGEST_TOKEN＋使用者標頭呼叫 127.0.0.1:8080 掃描器後端），登入後免再登入、功能與掃描器等價（雙面/辨識鏈/脈絡/歸檔郵件收件者保留/多收件人）；唯讀者 /scan 與存檔皆 403。card.example.com 全站 301 轉址 https://contacts.example.com/scan（healthz 除外），舊書籤不失效；掃描器服務保留僅作後端 API。作法理由：最小風險、不合併 2286 行掃描器程式、辨識/前處理零改動。
+- 地圖照片整合 1+2（2026-12-23）：節點顯示名片正面縮圖（圓形裁切，無照片用姓名首字＋公司色），點節點彈出正反面大圖（點按放大）＋基本資訊＋進詳情；地圖頁「📷 拍照新增」→ /scan?from=map，存檔成功自動回地圖，新節點依公司歸簇（新公司開新扇區）並與中心「我」連線。驗收：26 節點 front:true 26、map/scan JS node --check 通過、測試卡經 /scan-api/save 進池 26→27 含照片/郵件寄出後清除回 26、cards.jsonl 29 行不變。備份 app.py.bak-20261223-merge（兩邊）。md5 contacts 513cd3c4…、scanner 94cff867…。
