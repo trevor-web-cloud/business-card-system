@@ -1059,8 +1059,13 @@ class H(BaseHTTPRequestHandler):
         if code != 200:
             return self.send_html(page("掃描名片", "<div class=card>掃描服務回應異常。</div>", user), 502)
         h = body.decode("utf-8", "replace")
-        for a in ("scan", "scan-status", "save", "resend", "delete", "cards", "logout"):
+        for a in ("scan-status", "scan", "save", "resend", "delete", "cards", "logout"):
+            # 須同時改寫 api('/x' 與 api('/x? 兩種寫法：scan-status 帶
+            # ?id= 查詢字串，只比對結尾引號會漏改，輪詢打到 contacts
+            # 本體回 404 HTML、前端 JSON 解析失敗而無限卡「辨識中」
+            # （2026-12-28 實證根因）。
             h = h.replace(f"api('/{a}'", f"api('/scan-api/{a}'").replace(f'api("/{a}"', f'api("/scan-api/{a}"')
+            h = h.replace(f"api('/{a}?", f"api('/scan-api/{a}?").replace(f'api("/{a}?', f'api("/scan-api/{a}?')
         h = h.replace("fetch('/me'", "fetch('/scan-api/me'")
         nav = nav_html(user, "/scan")
         bar = ('<style>body{max-width:1160px!important;padding:0 16px 24px;box-sizing:border-box}'

@@ -1635,7 +1635,7 @@ img{max-width:100%}#preview{max-height:300px}.muted{color:#666;font-size:14px}
 </div></div>
 <label><input type="checkbox" id="autopre" checked> 自動偵測邊框、去邊、翻正、銳化</label><br>
 <button id="scanBtn" onclick="scan()">辨識</button>
-<span id="status" class="muted"></span>
+<span id="status" class="muted"></span> <button id="scanRetry" onclick="scan()" style="display:none">重試辨識</button>
 <div id="detectWarn"></div>
 <form id="edit" style="display:none" onsubmit="return false">
 <h2>辨識結果（可修改）</h2>
@@ -1789,18 +1789,31 @@ document.getElementById('address_alt_lang').addEventListener('input',updateAltLa
 async function scan(){if(window._scanning)return;if(!lastB64){alert('請先選一張正面照片');return;}
   window._scanning=true;let _sb=document.getElementById('scanBtn');if(_sb)_sb.disabled=true;
   let _slowT=setTimeout(()=>{document.getElementById('status').textContent='辨識中…（API 無回應時已寄郵件辨識，可能需數分鐘，請勿關閉）';},8000);
-  try{document.getElementById('status').textContent='辨識中…';let _dw0=document.getElementById('detectWarn');_dw0.textContent='';_dw0.style.display='none';
+  try{document.getElementById('status').textContent='辨識中…';let _rb0=document.getElementById('scanRetry');if(_rb0)_rb0.style.display='none';let _dw0=document.getElementById('detectWarn');_dw0.textContent='';_dw0.style.display='none';
   let res=await api('/scan',{method:'POST',body:JSON.stringify({async:true,image_base64:lastB64,mime_type:lastMime,filename:lastName,image_back_base64:lastBackB64||'',back_mime_type:lastBackMime,preprocess:document.getElementById('autopre').checked})});
   let j=await res.json();
-  if(j.job_id){let _job=j.job_id;let _t0=Date.now();j=null;
-    while(Date.now()-_t0<20*60*1000){await new Promise(r=>setTimeout(r,1000));
-      let _sr=await api('/scan-status?id='+encodeURIComponent(_job),{method:'GET'}).catch(()=>null);
-      if(!_sr)continue;let _sj=await _sr.json().catch(()=>null);if(!_sj)continue;
+  if(j.job_id){let _job=j.job_id;let _t0=Date.now();let _fails=0;let _mail=false;j=null;
+    let _fail=(m)=>{document.getElementById('status').textContent=m;let _rb=document.getElementById('scanRetry');if(_rb)_rb.style.display='inline-block';};
+    while(Date.now()-_t0<(_mail?16*60*1000:360*1000)){await new Promise(r=>setTimeout(r,1000));
+      let _ctl=(typeof AbortController!=='undefined')?new AbortController():null;
+      let _to=_ctl?setTimeout(()=>_ctl.abort(),10000):null;
+      let _sr=await api('/scan-status?id='+encodeURIComponent(_job),{method:'GET',signal:_ctl?_ctl.signal:undefined}).catch(()=>null);
+      if(_to)clearTimeout(_to);
+      if(!_sr||!_sr.ok){_fails++;
+        if(_sr&&_sr.status===404){_fail('失敗：辨識工作已失效或結果無法取得，請按「重試辨識」');return;}
+        if(_fails>=15){_fail('失敗：連續無法取得辨識結果，請確認網路後按「重試辨識」');return;}
+        continue;}
+      let _sj=await _sr.json().catch(()=>null);
+      if(!_sj||typeof _sj.status==='undefined'){_fails++;
+        if(_fails>=15){_fail('失敗：辨識結果回應異常，請按「重試辨識」');return;}
+        continue;}
+      _fails=0;
       if(_sj.status==='done'){j=_sj;break;}
-      if(_sj.status==='running'&&_sj.stage==='mail_queued'){let _el=Math.floor((Date.now()-_t0)/1000);document.getElementById('status').textContent='已排程郵件辨識，請等待…已等待 '+Math.floor(_el/60)+' 分 '+(_el%60)+' 秒（結果回來自動填表，最長約 15 分鐘，請勿關閉）';}
-      else if(_sj.status==='running'&&Date.now()-_t0>8000){let _el=Math.floor((Date.now()-_t0)/1000);document.getElementById('status').textContent='辨識中…已等待 '+Math.floor(_el/60)+' 分 '+(_el%60)+' 秒（API 無回應時郵件辨識最長約 15 分鐘，請勿關閉）';}}
-    if(!j){document.getElementById('status').textContent='失敗：辨識逾時，請稍後再試';return;}}
-  if(!j.ok){document.getElementById('status').textContent='失敗：'+(j.error||res.status);return;}
+      if(_sj.status!=='running'){_fail('失敗：辨識回應異常，請按「重試辨識」');return;}
+      if(_sj.stage==='mail_queued'){_mail=true;let _el=Math.floor((Date.now()-_t0)/1000);document.getElementById('status').textContent='已排程郵件辨識，請等待…已等待 '+Math.floor(_el/60)+' 分 '+(_el%60)+' 秒（結果回來自動填表，最長約 15 分鐘，請勿關閉）';}
+      else if(Date.now()-_t0>3000){let _el=Math.floor((Date.now()-_t0)/1000);document.getElementById('status').textContent='辨識中…已等待 '+Math.floor(_el/60)+' 分 '+(_el%60)+' 秒（API 無回應時郵件辨識最長約 15 分鐘，請勿關閉）';}}
+    if(!j){_fail('失敗：辨識逾時（'+(_mail?'郵件辨識逾 16 分鐘':'逾 6 分鐘')+'），請按「重試辨識」');return;}}
+  if(!j.ok){document.getElementById('status').textContent='失敗：'+(j.error||res.status);let _rb1=document.getElementById('scanRetry');if(_rb1)_rb1.style.display='inline-block';return;}
   let pr=j.preprocess||{};let msg=j.cached?'已取回快取辨識結果，請確認後儲存':'辨識完成，請確認後儲存';
   if(pr.detected){msg+='（正面已自動去邊、翻正 '+(pr.angle_deg??'')+'°，並銳化）';}
   else if(pr.sharpened){msg+='（正面未偵測到邊框，用原圖辨識，已銳化）';}
@@ -1830,7 +1843,7 @@ async function scan(){if(window._scanning)return;if(!lastB64){alert('請先選�
   let c=j.card;document.getElementById('edit').style.display='block';
   for(let k of ['name','name_alt','name_alt_lang','company','title','department','phone','extension','mobile','fax','email','website','address','address_alt','address_alt_lang','notes','category','industry']){let el=document.getElementById(k);if(el)el.value=c[k]||'';}
   updateAltLabels();
-  let _et=document.getElementById('email_to');if(c.email_to)_et.value=c.email_to;else if(!_et.value){try{let _rc=localStorage.getItem('cardScanner.recipient');if(_rc)_et.value=_rc;}catch(e){}}}catch(e){document.getElementById('status').textContent='失敗：連線中斷，請確認網路後再試';}finally{clearTimeout(_slowT);window._scanning=false;if(_sb)_sb.disabled=false;}}
+  let _et=document.getElementById('email_to');if(c.email_to)_et.value=c.email_to;else if(!_et.value){try{let _rc=localStorage.getItem('cardScanner.recipient');if(_rc)_et.value=_rc;}catch(e){}}}catch(e){document.getElementById('status').textContent='失敗：連線中斷，請確認網路後按「重試辨識」';let _rb2=document.getElementById('scanRetry');if(_rb2)_rb2.style.display='inline-block';}finally{clearTimeout(_slowT);window._scanning=false;if(_sb)_sb.disabled=false;}}
 async function saveCard(){if(window._saving)return;window._saving=true;let _svb=document.getElementById('saveBtn');if(_svb){_svb.disabled=true;_svb.textContent='儲存中…';}
   try{let c={image_base64:frontB64||lastB64,image_back_base64:backB64,image_rotation:frontRot,image_back_rotation:backRot,model:window._scanModel||''};for(let k of ['name','name_alt','name_alt_lang','company','title','department','phone','extension','mobile','fax','email','website','address','address_alt','address_alt_lang','notes','category','industry','metAt','metVia','labels'])c[k]=document.getElementById(k).value;c.email_to=document.getElementById('email_to').value;
   let res=await api('/save',{method:'POST',body:JSON.stringify(c)});let j=await res.json();
