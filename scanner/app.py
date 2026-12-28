@@ -1669,7 +1669,7 @@ function setPhoto(side,srcCanvas,name){
   let c=document.createElement('canvas');let s=Math.min(1,2000/Math.max(srcCanvas.width,srcCanvas.height));
   c.width=Math.round(srcCanvas.width*s);c.height=Math.round(srcCanvas.height*s);
   c.getContext('2d').drawImage(srcCanvas,0,0,c.width,c.height);
-  let url=c.toDataURL('image/jpeg',0.92);
+  let url=c.toDataURL('image/jpeg',0.85);
   if(side==='front'){lastB64=url.split(',')[1];lastMime='image/jpeg';lastName=name||'card.jpg';
     let p=document.getElementById('preview');p.src=url;p.style.display='block';}
   else{lastBackB64=url.split(',')[1];lastBackMime='image/jpeg';
@@ -1679,9 +1679,12 @@ function handleFile(side,f,inputEl){
   if(!f)return;
   if(f.size>10*1024*1024){alert('照片超過 10MB，請換一張較小的照片或降低解析度');inputEl.value='';return;}
   let r=new FileReader();r.onload=()=>{let img=new Image();
-    img.onload=()=>{let c=document.createElement('canvas');c.width=img.width;c.height=img.height;
-      c.getContext('2d').drawImage(img,0,0);setPhoto(side,c,f.name);};
-    img.onerror=()=>{alert('無法讀取這張照片，請換一張（建議 JPG）');inputEl.value='';};
+    let _orig=()=>{let b64=String(r.result).split(',')[1]||'';
+      if(side==='front'){lastB64=b64;lastMime=f.type||'image/jpeg';lastName=f.name||'card.jpg';}
+      else{lastBackB64=b64;lastBackMime=f.type||'image/jpeg';}};
+    img.onload=()=>{try{let c=document.createElement('canvas');c.width=img.width;c.height=img.height;
+      c.getContext('2d').drawImage(img,0,0);setPhoto(side,c,f.name);}catch(e){_orig();}};
+    img.onerror=()=>{_orig();};
     img.src=r.result;};r.readAsDataURL(f);
 }
 document.getElementById('file').addEventListener('change',e=>{liveFront=false;handleFile('front',e.target.files[0],e.target);});
@@ -1790,7 +1793,7 @@ async function scan(){if(window._scanning)return;if(!lastB64){alert('請先選�
   let res=await api('/scan',{method:'POST',body:JSON.stringify({async:true,image_base64:lastB64,mime_type:lastMime,filename:lastName,image_back_base64:lastBackB64||'',back_mime_type:lastBackMime,preprocess:document.getElementById('autopre').checked})});
   let j=await res.json();
   if(j.job_id){let _job=j.job_id;let _t0=Date.now();j=null;
-    while(Date.now()-_t0<20*60*1000){await new Promise(r=>setTimeout(r,3000));
+    while(Date.now()-_t0<20*60*1000){await new Promise(r=>setTimeout(r,1000));
       let _sr=await api('/scan-status?id='+encodeURIComponent(_job),{method:'GET'}).catch(()=>null);
       if(!_sr)continue;let _sj=await _sr.json().catch(()=>null);if(!_sj)continue;
       if(_sj.status==='done'){j=_sj;break;}

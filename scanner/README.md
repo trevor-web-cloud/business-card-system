@@ -61,3 +61,7 @@ Python，只聽 127.0.0.1:8080，公開走 Tailscale Funnel。
 - 公開入口整合至 https://contacts.example.com（掃描頁 /scan，contacts 內嵌本服務頁面並代理 /scan-api/*）；card.example.com 全站 301 轉址 contacts/scan（healthz 除外），舊書籤不失效。
 - 本服務保留作後端 API（127.0.0.1:8080）：新增同機內部認證——X-Ingest-Token（=CONTACTS_INGEST_TOKEN）＋X-User-Email/X-User-Role 標頭，contacts 登入後掃描免再登入；OTP 登入頁仍保留作後備（僅同機直連可達，公開 card 網域已轉址）。
 - 辨識鏈、照片處理、歸檔郵件、權限（唯讀者 403）不變。備份 app.py.bak-20261223-merge；md5 94cff867…。
+## v1.2.4 掃描提速（2026-12-28）
+- 前端辨識輪詢 /scan-status 間隔 3s→1s，結果就緒最多省 2 秒顯示延遲。
+- 上傳前前端壓圖：canvas 縮放長邊上限 2000px、JPEG q85（正反面與即時拍攝皆適用，與伺服器辨識上限同級）；壓圖/解碼失敗（如 HEIC canvas 不支援）退回原圖上傳不中斷流程。存檔處理版品質不變。
+- 驗證：4000px 模擬圖壓至 2000px（5.48MB→0.94MB，約 17%）、served JS node --check、py_compile、部署後公開入口 200、真實資料筆數未動。
